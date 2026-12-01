@@ -19,7 +19,8 @@ enum ThreeMFExport {
         let colors = PartColorState.resolved(in: nodes, overrides: overrides)
         var result: [Int: Presentation] = [:]
         for node in nodes.flatMap(\.flattened) where !node.solidIndices.isEmpty {
-            let part = Presentation(name: node.name, color: colors[node.id] ?? PartColorState.defaultFinish)
+            // 3MF colors are RGB; opacity belongs to RAD's display.
+            let part = Presentation(name: node.name, color: (colors[node.id] ?? PartColorState.defaultFinish).opaque)
             for solid in node.solidIndices { result[solid] = part }
         }
         return result

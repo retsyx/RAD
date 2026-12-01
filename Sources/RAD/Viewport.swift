@@ -114,12 +114,18 @@ struct CADViewport: NSViewRepresentable {
 }
 
 final class CADSceneView: NSView {
+    /// The shader argument holding a translucent face's opacity: the display's
+    /// fixed translucency, or a part's color alpha in shaded and edge displays.
+    static let opacityKey = "cadOpacity"
     // CAD translucency fades the whole lit face, including PBR specular
-    // reflections, as premultiplied color accumulated without depth testing.
+    // reflections, as premultiplied color accumulated without testing other
+    // translucent faces' depth.
     private static let translucentFragment = """
     #pragma opaque
+    #pragma arguments
+    float cadOpacity;
     #pragma body
-    _output.color *= \(CADTranslucency.alpha);
+    _output.color *= cadOpacity;
     """
     private static let opaqueFragment = """
     #pragma opaque
@@ -128,9 +134,13 @@ final class CADSceneView: NSView {
     """
     /// Each translucent face layer multiplies the remaining transmittance.
     private static let revealageFragment = """
+    #pragma arguments
+    float cadOpacity;
     #pragma body
-    _output.color = float4(\(1 - CADTranslucency.alpha));
+    _output.color = float4(1.0 - cadOpacity);
     """
+    private static let visibilityCopyName = "visibility"
+    private static let revealageCopyName = "revealage"
     private static let selectionColor = NSColor(srgbRed: 0.92, green: 0.61, blue: 0.24, alpha: 1)
     private static let selectionEmission = NSColor(srgbRed: 0.12, green: 0.05, blue: 0.005, alpha: 1)
     private static let edgeInk = NSColor(srgbRed: 0.025, green: 0.035, blue: 0.05, alpha: 1)
@@ -263,12 +273,17 @@ final class CADSceneView: NSView {
     private var highlightedHoverEdge: CADCreaseEdge?
     private var projectionSize = NSSize.zero
     private struct RenderStyle: Equatable {
-        var mode: ViewportDisplayMode
-        var selected: Set<Int>
+        let mode: ViewportDisplayMode
+        let selected: Set<Int>
         /// A visible, unselected part under an Option hover.
-        var hovered: Int?
-        var hidden: Set<Int>
-        var colors: [Int: PartColor]
+        let hovered: Int?
+        let hidden: Set<Int>
+        let colors: [Int: PartColor]
+        /// Solids whose color alpha is below 1. Shaded and edge displays draw
+        /// them over the opaque scene; the other displays ignore alpha.
+        let partialSolids: Set<Int>
+        /// Whether a visible solid is partially opaque.
+        let composesPartialOpacity: Bool
 
         init(mode: ViewportDisplayMode, selected: Set<Int>, hovered: Int?, hidden: Set<Int>, colors: [Int: PartColor]) {
             self.mode = mode
@@ -276,7 +291,11 @@ final class CADSceneView: NSView {
             self.hovered = hovered.flatMap { selected.contains($0) || hidden.contains($0) ? nil : $0 }
             self.hidden = hidden
             self.colors = colors
+            partialSolids = mode == .shaded || mode == .edges ? Set(colors.compactMap { $0.value.alpha < 1 ? $0.key : nil }) : []
+            composesPartialOpacity = !partialSolids.subtracting(hidden).isEmpty
         }
+
+        func opacity(of solid: Int) -> Double { colors[solid]?.alpha ?? 1 }
     }
     private var appliedStyle: RenderStyle?
     private var resourcePreparationID = UUID()
@@ -763,45 +782,84 @@ final class CADSceneView: NSView {
     }
 
     /// A depth-only or transmittance copy of a solid's faces, sharing its
-    /// geometry buffers. Shown only in translucent mode.
+    /// geometry buffers. Shown in translucent mode, and while shaded and edge
+    /// displays draw partially opaque solids over the opaque scene.
     static func translucentCopy(of geometry: SCNGeometry, category: Int, visible: Bool) -> SCNNode {
         let copy = SCNGeometry(sources: geometry.sources, elements: geometry.elements)
         let material = SCNMaterial()
         material.lightingModel = .constant
         material.isDoubleSided = true
-        if category == CADViewportCategory.visibility {
-            // Nearest solid depth belongs only to ordinary decorations.
+        let visibility = category == CADViewportCategory.visibility || category == CADViewportCategory.meshVisibility
+        if visibility {
+            // Nearest solid depth belongs only to ordinary decorations, and
+            // to partially opaque faces behind opaque solids.
             material.colorBufferWriteMask = []
             material.writesToDepthBuffer = true
             material.readsFromDepthBuffer = true
         } else {
             // Multiplicative transmittance is independent of draw order and
-            // never rejected by depth.
+            // never rejected by another translucent face's depth.
             material.shaderModifiers = [.fragment: Self.revealageFragment]
+            material.setValue(NSNumber(value: CADTranslucency.alpha), forKey: opacityKey)
             material.blendMode = .multiply
             material.writesToDepthBuffer = false
             material.readsFromDepthBuffer = false
         }
         copy.materials = [material]
         let node = SCNNode(geometry: copy)
+        node.name = visibility ? visibilityCopyName : revealageCopyName
         node.categoryBitMask = category
         node.isHidden = !visible
         return node
     }
 
+    /// Translucent mode shows every solid's copies with its fixed opacity
+    /// (`exact` solids' copies only in mesh frames). Shaded and edge displays
+    /// use a partially opaque solid's copies with its color alpha, depth
+    /// tested against opaque solids, whose depth-only copies then draw first
+    /// in each of those passes.
+    private static func styleCopies(of node: SCNNode, exact: Bool, translucent: Bool, partial: Bool, layered: Bool,
+                                    opacity: Float) {
+        for copy in node.childNodes {
+            switch copy.name {
+            case visibilityCopyName:
+                let shown = translucent || layered
+                if copy.isHidden == shown { copy.isHidden = !shown }
+                copy.categoryBitMask = !layered ? (exact ? CADViewportCategory.meshVisibility : CADViewportCategory.visibility)
+                    : partial ? CADViewportCategory.partialVisibility : CADViewportCategory.opaqueVisibility
+                copy.renderingOrder = layered && !partial ? CADTranslucency.opaqueDepthRenderingOrder : 0
+            case revealageCopyName:
+                let shown = translucent || partial
+                if copy.isHidden == shown { copy.isHidden = !shown }
+                copy.categoryBitMask = partial ? CADViewportCategory.partialRevealage
+                    : exact ? CADViewportCategory.meshRevealage : CADViewportCategory.revealage
+                if let material = copy.geometry?.firstMaterial {
+                    material.setValue(NSNumber(value: opacity), forKey: opacityKey)
+                    material.readsFromDepthBuffer = partial
+                }
+            default:
+                break
+            }
+        }
+    }
+
     /// Switches a solid's face material between opaque shading and additive
     /// translucent accumulation. Convex-only dual-layer sorting changes with
     /// the view on CAD shells. Translucent faces instead add premultiplied
-    /// color without depth testing, so every contribution is independent of
-    /// object and triangle submission order; depth-only and transmittance
-    /// copies supply decoration occlusion and coverage.
-    static func configureFaceMaterial(_ material: SCNMaterial, translucent: Bool) {
+    /// color without testing each other's depth, so every contribution is
+    /// independent of object and triangle submission order; depth-only and
+    /// transmittance copies supply decoration occlusion and coverage.
+    /// Partially opaque faces in shaded and edge displays read the depth of
+    /// opaque solids, which their accumulation pass draws first.
+    static func configureFaceMaterial(_ material: SCNMaterial, translucent: Bool,
+                                      opacity: Float = CADTranslucency.alpha, readsDepth: Bool = false) {
         material.transparency = 1
         material.shaderModifiers = [.fragment: translucent ? translucentFragment : opaqueFragment]
+        if translucent { material.setValue(NSNumber(value: opacity), forKey: opacityKey) }
         material.transparencyMode = .aOne
         material.blendMode = translucent ? .add : .alpha
         material.writesToDepthBuffer = !translucent
-        material.readsFromDepthBuffer = !translucent
+        material.readsFromDepthBuffer = !translucent || readsDepth
         material.isDoubleSided = translucent
     }
 
@@ -1013,21 +1071,34 @@ final class CADSceneView: NSView {
         var frame = CADViewportFrame(width: width, height: height, referenceHeight: Double(bounds.height),
                                      translucent: mode == .translucent, palette: Self.highlightPalette)
         guard hasModel, !isPreparingResources, width > 0, height > 0 else { return frame }
+        let style = appliedStyle
+        if let style, style.composesPartialOpacity {
+            frame.partialOpacity = true
+            frame.partialEdges = style.mode == .edges && hasOwnedEdges
+                && style.partialSolids.contains { !hiddenSolids.contains($0) && ownedEdgeSolids.contains($0) }
+        }
         if mode != .wireframe, let resources = fieldResources {
             var instances: [CADFieldInstance] = []
             for solid in resources.parts.keys.sorted() where !hiddenSolids.contains(solid) {
                 let highlight = partHighlight(selected: selectedSolids.contains(solid), hovered: hoveredPart == solid)
                 let color = highlight ?? assignedColor(for: solid) ?? NSColor(srgbRed: 0.70, green: 0.75, blue: 0.80, alpha: 1)
                 let albedo = CADHighlightPalette.linear(color), glow = CADHighlightPalette.linear(Self.selectionEmission)
+                let partial = style?.partialSolids.contains(solid) == true
                 instances.append(CADFieldInstance(
                     solid: solid, model: ViewportRigidTransform.sceneMatrix(solidMatrices[solid] ?? matrix_identity_double4x4),
                     albedo: SIMD3(albedo.x, albedo.y, albedo.z),
-                    emission: highlight != nil ? SIMD3(glow.x, glow.y, glow.z) : .zero))
+                    emission: highlight != nil ? SIMD3(glow.x, glow.y, glow.z) : .zero,
+                    alpha: partial ? Float(style?.opacity(of: solid) ?? 1) : 1))
             }
             let visible = solidNodes.keys.filter { !hiddenSolids.contains($0) }.count
             let field = CADFieldFrame(resources: resources, instances: instances, lights: fieldLights,
                                       complete: instances.count == visible, debug: fieldDebugMode)
-            frame.field = field
+            // Stored partially opaque layers are depth tested only against
+            // exact opaque parts: with parts drawn from display meshes, the
+            // frame draws every part from its display mesh.
+            if !frame.partialOpacity || field.complete { frame.field = field }
+        }
+        if let field = frame.field {
             let camera = cameraNode.camera
             let orthographic = camera?.usesOrthographicProjection ?? false
             let extent = Float(orthographic ? camera?.orthographicScale ?? 1 : Double(camera?.fieldOfView ?? 0))
@@ -1141,19 +1212,27 @@ final class CADSceneView: NSView {
         let previous = appliedStyle
         appliedStyle = style
         let translucent = mode == .translucent
+        // Partially opaque solids are drawn over the opaque scene, which
+        // then supplies their occluding depth.
+        let partialSolids = style.partialSolids, layered = style.composesPartialOpacity
+        let previousPartial = previous?.partialSolids ?? [], previousLayered = previous?.composesPartialOpacity ?? false
+        let exactSolids = Set(installedField?.parts.keys ?? [:].keys)
         let coloredLegacyWire = !hasOwnedEdges && mode == .wireframe && !solidColors.isEmpty
         for node in edgeNode.childNodes {
             let solid = solidIndex(of: node, prefix: "edges:")
             let hidden = solid.map { hiddenSolids.contains($0) } ?? (!hiddenSolids.isEmpty || coloredLegacyWire)
+            let partial = solid.map(partialSolids.contains) ?? false
             if let previous, previous.mode == mode,
                (solid.map { previous.hidden.contains($0) } ?? (!previous.hidden.isEmpty ||
                     (!hasOwnedEdges && previous.mode == .wireframe && !previous.colors.isEmpty))) == hidden,
-               mode != .wireframe || solid.map({ previous.colors[$0] == solidColors[$0] }) != false {
+               (solid.map(previousPartial.contains) ?? false) == partial,
+               mode != .wireframe || solid.map({ previous.colors[$0]?.opaque == solidColors[$0]?.opaque }) != false {
                 continue
             }
             // Older projects have one combined edge buffer. Never keep that
             // buffer visible after hiding a part, since its lines include it.
             node.isHidden = hidden
+            node.categoryBitMask = partial ? CADViewportCategory.partialDecorations : CADViewportCategory.decorations
             node.geometry?.firstMaterial?.diffuse.contents = mode == .wireframe ? solid.flatMap { assignedColor(for: $0) } ?? NSColor(srgbRed: 0.70, green: 0.75, blue: 0.80, alpha: 1)
                 : Self.edgeInk
             node.geometry?.firstMaterial?.readsFromDepthBuffer = mode != .wireframe
@@ -1162,11 +1241,15 @@ final class CADSceneView: NSView {
         for node in modelNode.childNodes {
             guard let solid = solidIndex(of: node) else { continue }
             let selected = selectedSolids.contains(solid)
-            let highlight = partHighlight(selected: selected, hovered: style.hovered == solid)
+            let hovered = style.hovered == solid
+            let highlight = partHighlight(selected: selected, hovered: hovered)
+            let partial = partialSolids.contains(solid)
             if let previous, previous.mode == mode,
                previous.selected.contains(solid) == selected,
                previous.hidden.contains(solid) == hiddenSolids.contains(solid),
-               selected || style.hovered == solid || previous.hovered == solid || previous.colors[solid] == solidColors[solid],
+               previousPartial.contains(solid) == partial, previousLayered == layered,
+               previous.colors[solid] == solidColors[solid] || ((selected || hovered || previous.hovered == solid)
+                    && previous.opacity(of: solid) == style.opacity(of: solid)),
                hasOwnedEdges || (previous.hidden.isEmpty == hiddenSolids.isEmpty && previous.colors.isEmpty == solidColors.isEmpty) {
                 // A part hover only retints the existing material.
                 if partHighlight(selected: selected, hovered: previous.hovered == solid) != highlight
@@ -1181,11 +1264,18 @@ final class CADSceneView: NSView {
             let needsTriangleWire = hasOwnedEdges ? !ownedEdgeSolids.contains(solid)
                 : !hiddenSolids.isEmpty || coloredLegacyWire || edgeNode.childNodes.isEmpty
             node.isHidden = hiddenSolids.contains(solid) || (mode == .wireframe && !needsTriangleWire)
+            let exact = exactSolids.contains(solid)
+            node.categoryBitMask = partial ? CADViewportCategory.partialFaces
+                : exact ? CADViewportCategory.meshFaces : CADViewportCategory.faces
             node.geometry?.firstMaterial?.fillMode = mode == .wireframe ? .lines : .fill
             // Let interior parts show through the filled surfaces. Restore
             // depth writing and opaque materials when leaving this mode.
-            if let material = node.geometry?.firstMaterial { Self.configureFaceMaterial(material, translucent: translucent) }
-            for copy in node.childNodes where copy.isHidden == translucent { copy.isHidden = !translucent }
+            let opacity = translucent ? CADTranslucency.alpha : Float(style.opacity(of: solid))
+            if let material = node.geometry?.firstMaterial {
+                Self.configureFaceMaterial(material, translucent: translucent || partial, opacity: opacity, readsDepth: partial)
+            }
+            Self.styleCopies(of: node, exact: exact, translucent: translucent, partial: partial, layered: layered,
+                             opacity: opacity)
             tint(node.geometry?.firstMaterial, solid: solid, highlight: highlight)
         }
         return true

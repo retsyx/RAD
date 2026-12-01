@@ -1,4 +1,4 @@
-"""Opaque sRGB colors remain semantic part metadata."""
+"""sRGB colors and their opacity remain semantic part metadata."""
 import copy
 import json
 import math
@@ -77,9 +77,24 @@ result.add(box((2, 3, 4)).translate((10, 0, 0)), id='user-folder:test', name='Fo
         self.assertEqual(parts[1]["children"][0]["id"], 'body:["user-folder:test",0]')
         self.assert_color(parts[1]["children"][0], (0.25, 0.5, 0.75))
 
-    def test_invalid_and_nonopaque_colors_are_rejected_with_actionable_error(self):
-        for color in ("(0.2, 0.4, 0.6, 0.5)", "(0.2, 0.4)", "(1.2, 0, 0)", "(math.nan, 0, 0)", "'#12345'",
-                      "'red'", "(True, 0, 0)"):
+    def test_assembly_color_alpha_is_inherited_opacity_metadata(self):
+        source = """
+result = Assembly('Product', id='product', color=(0.2, 0.4, 0.6, 0.25))
+result.add(box((2, 3, 4)), id='body', name='Body')
+result.add(box((1, 2, 3)), id='window', name='Window', at=Placement(translate=(10, 0, 0)), color=(0.8, 0.1, 0.4, 0))
+result.add(box(1), id='post', name='Post', at=Placement(translate=(0, 10, 0)), color=(0.1, 0.2, 0.3, 1))
+"""
+        nodes = {node["id"]: node for node in flatten(self.build(source)["parts"])}
+        self.assertEqual(set(nodes["body"]["color"]), {"red", "green", "blue", "alpha"})
+        for key, rgb, alpha in (("body", (0.2, 0.4, 0.6), 0.25), ("window", (0.8, 0.1, 0.4), 0)):
+            for channel, value in zip(("red", "green", "blue"), rgb):
+                self.assertAlmostEqual(nodes[key]["color"][channel], value, places=6)
+            self.assertAlmostEqual(nodes[key]["color"]["alpha"], alpha, places=6)
+        self.assert_color(nodes["post"], (0.1, 0.2, 0.3))
+
+    def test_invalid_colors_are_rejected_with_actionable_error(self):
+        for color in ("(0.2, 0.4)", "(0.2, 0.4, 0.6, 0.5, 1)", "(1.2, 0, 0)", "(math.nan, 0, 0)", "(0, 0, 0, 1.5)",
+                      "(0, 0, 0, -0.1)", "(0, 0, 0, math.nan)", "'#12345'", "'red'", "(True, 0, 0)"):
             source = f"result = Assembly()\nresult.add(box(1), name='Box', color={color})"
             with self.subTest(color=color), self.assertRaisesRegex(ModelError, r"color must be \(r, g, b\)"):
                 self.build(source)
@@ -87,12 +102,15 @@ result.add(box((2, 3, 4)).translate((10, 0, 0)), id='user-folder:test', name='Fo
     def test_saved_color_schema_is_optional_strict_and_finite(self):
         part = {"id": "body", "name": "Body", "solidIndices": [0], "children": None}
         self.assertEqual(validate_parts([part], 1), [part])
-        for color in (None, {"red": 0.1, "green": 0.2, "blue": 0.3}):
+        for color in (None, {"red": 0.1, "green": 0.2, "blue": 0.3}, {"red": 0.1, "green": 0.2, "blue": 0.3, "alpha": 0.5},
+                      {"red": 0, "green": 0, "blue": 0, "alpha": 0}):
             candidate = {**part, "color": color}
             self.assertEqual(validate_parts([candidate], 1), [candidate])
-        invalid = [[], "red", {}, {"red": 0, "green": 0}, {"red": 0, "green": 0, "blue": 0, "alpha": 0.5}]
+        invalid = [[], "red", {}, {"red": 0, "green": 0}, {"red": 0, "green": 0, "alpha": 0.5},
+                   {"red": 0, "green": 0, "blue": 0, "opacity": 0.5}]
         for value in (-0.01, 1.01, 10 ** 1000, math.nan, math.inf, True, "0.5", None):
             invalid.append({"red": value, "green": 0.2, "blue": 0.3})
+            invalid.append({"red": 0.1, "green": 0.2, "blue": 0.3, "alpha": value})
         for color in invalid:
             with self.subTest(color=color), self.assertRaisesRegex(ModelError, "finite sRGB"):
                 validate_parts([{**part, "color": color}], 1)

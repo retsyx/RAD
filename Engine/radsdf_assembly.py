@@ -14,7 +14,8 @@ Assembly is a folder of physical parts and sub-folders:
   disconnected pieces.
 - `id` is the part's stable identity; parts without one get an identity
   derived from their name or position in the tree.
-- `color` ((r, g, b) in 0..1 or "#RRGGBB"), `print_down` (the outward
+- `color` ((r, g, b) or (r, g, b, a) in 0..1, or "#RRGGBB"; a is the
+  opacity, 1 when omitted), `print_down` (the outward
   direction that faces the build plate when 3D printing) and `reference`
   are inherited by descendants that do not set their own.
 - `reference=True` marks reference parts, such as a circuit board inside an
@@ -106,10 +107,11 @@ def _identity(value, label="id"):
 
 
 def _color(value):
-    """(r, g, b) in 0..1 or "#RRGGBB" as an (r, g, b) tuple of floats."""
+    """(r, g, b) or (r, g, b, a) in 0..1, or "#RRGGBB", as a tuple of floats.
+    An opaque color (a == 1) is (r, g, b); a is the part's opacity."""
     if value is None:
         return None
-    message = 'color must be (r, g, b) with values between 0 and 1, or "#RRGGBB".'
+    message = 'color must be (r, g, b) or (r, g, b, a) with values between 0 and 1, or "#RRGGBB".'
     if isinstance(value, str):
         text = value.strip()
         if len(text) != 7 or text[0] != "#" or any(char not in "0123456789abcdefABCDEF" for char in text[1:]):
@@ -119,7 +121,7 @@ def _color(value):
         items = list(value)
     except TypeError:
         raise SDFError(message) from None
-    if len(items) != 3:
+    if len(items) not in (3, 4):
         raise SDFError(message)
     rgb = []
     for item in items:
@@ -129,6 +131,9 @@ def _color(value):
         if not math.isfinite(item) or not 0.0 <= item <= 1.0:
             raise SDFError(message)
         rgb.append(item)
+    # Opaque colors keep their three components.
+    if len(rgb) == 4 and rgb[3] == 1.0:
+        rgb.pop()
     return tuple(rgb)
 
 
@@ -257,7 +262,7 @@ class Part:
     shape = property(lambda self: self._shape, doc="The part's shape before placement.")
     id = property(lambda self: self._id, doc="The explicit stable identity, or None.")
     name = property(lambda self: self._name, doc="The display name, or None.")
-    color = property(lambda self: self._color, doc="Own (r, g, b) color, or None to inherit.")
+    color = property(lambda self: self._color, doc="Own (r, g, b) or (r, g, b, a) color, or None to inherit.")
     print_down = property(lambda self: self._print_down, doc="Own unit print-down direction, or None.")
     reference = property(lambda self: self._reference, doc="Own reference flag, or None to inherit.")
     at = property(lambda self: self._at, doc="Own Placement, or None.")
@@ -297,7 +302,7 @@ class Assembly:
 
     name = property(lambda self: self._name, doc="The display name, or None.")
     id = property(lambda self: self._id, doc="The explicit stable identity, or None.")
-    color = property(lambda self: self._color, doc="Own (r, g, b) color, or None to inherit.")
+    color = property(lambda self: self._color, doc="Own (r, g, b) or (r, g, b, a) color, or None to inherit.")
     print_down = property(lambda self: self._print_down, doc="Own unit print-down direction, or None.")
     reference = property(lambda self: self._reference, doc="Own reference flag, or None to inherit.")
     at = property(lambda self: self._at, doc="Own Placement, or None.")

@@ -25,8 +25,21 @@ enum CADViewportCategory {
     static let fieldVisibility = 1024
     static let fieldAccumulation = 2048
     static let fieldRevealage = 4096
+    /// Shaded and edge displays draw parts whose color alpha is below 1 over
+    /// the opaque scene. Mesh frames draw their display-mesh faces, edges,
+    /// depth-only copies (nearest solid depth for their edges) and
+    /// transmittance copies in passes of their own, depth tested against
+    /// the opaque solids' depth-only copies.
+    static let partialFaces = 8192
+    static let partialDecorations = 16384
+    static let partialVisibility = 32768
+    static let partialRevealage = 65536
+    static let opaqueVisibility = 131072
+    /// The field node that writes the nearest stored exact depth, opaque or
+    /// partially opaque, for partially opaque parts' edges.
+    static let fieldPartialVisibility = 262144
 
-    static let pickable = faces | meshFaces
+    static let pickable = faces | meshFaces | partialFaces
     static let opaqueScene = faces | decorations | probe | fieldOpaque
     static let translucentDecorations = visibility | decorations | probe | fieldVisibility
     static let translucentAccumulation = faces | fieldAccumulation
@@ -35,11 +48,17 @@ enum CADViewportCategory {
     static let translucentMeshDecorations = visibility | meshVisibility | decorations | probe
     static let translucentMeshAccumulation = faces | meshFaces
     static let translucentMeshRevealage = revealage | meshRevealage
+    static let partialMeshDecorations = opaqueVisibility | partialVisibility | partialDecorations
+    static let partialMeshAccumulation = opaqueVisibility | partialFaces
+    static let partialMeshRevealage = opaqueVisibility | partialRevealage
+    static let partialExactDecorations = fieldPartialVisibility | partialDecorations
 }
 
 /// Translucent faces keep this fraction of their complete shaded color.
 enum CADTranslucency {
     static let alpha: Float = 0.28
+    /// Draws opaque depth before anything that reads it in the same pass.
+    static let opaqueDepthRenderingOrder = -1_000_000
 }
 
 /// Linear highlight colors and the scene background used by the compositor.
@@ -149,6 +168,10 @@ struct CADViewportFrame: @unchecked Sendable {
     /// output pixels per point.
     var referenceHeight: Double
     var translucent: Bool
+    /// Shaded and edge displays composite parts whose color alpha is below 1
+    /// over the opaque scene, with those parts' edges when `partialEdges`.
+    var partialOpacity = false
+    var partialEdges = false
     var palette: CADHighlightPalette
     var seeds: [Seeds] = []
     var batches: [Batch] = []
@@ -190,6 +213,10 @@ final class CADViewportSceneSource: @unchecked Sendable {
     static let decorationsMeshCameraName = "radMeshTranslucentDecorationsCamera"
     static let accumulationMeshCameraName = "radMeshTranslucentAccumulationCamera"
     static let revealageMeshCameraName = "radMeshTranslucentRevealageCamera"
+    static let partialDecorationsCameraName = "radPartialDecorationsCamera"
+    static let partialDecorationsMeshCameraName = "radMeshPartialDecorationsCamera"
+    static let partialAccumulationMeshCameraName = "radMeshPartialAccumulationCamera"
+    static let partialRevealageMeshCameraName = "radMeshPartialRevealageCamera"
     static let probeCameraName = "radProbeCamera"
     static let probeName = "radFrameProbe"
     static let fieldNodeNames: [(CADFieldPassDelegate.Pass, String, Int)] = [
@@ -197,14 +224,21 @@ final class CADViewportSceneSource: @unchecked Sendable {
         (.visibility, "radFieldVisibility", CADViewportCategory.fieldVisibility),
         (.accumulation, "radFieldAccumulation", CADViewportCategory.fieldAccumulation),
         (.revealage, "radFieldRevealage", CADViewportCategory.fieldRevealage),
+        (.partialVisibility, "radFieldPartialVisibility", CADViewportCategory.fieldPartialVisibility),
     ]
 
     /// Pass cameras of one kind of frame: exact faces or display meshes.
+    /// Partially opaque parts in shaded and edge displays add their edges'
+    /// pass; mesh frames also accumulate their faces and transmittance, which
+    /// exact frames store with the exact layers.
     struct Cameras {
         var opaque: SCNNode
         var decorations: SCNNode
         var accumulation: SCNNode
         var revealage: SCNNode
+        var partialDecorations: SCNNode
+        var partialAccumulation: SCNNode?
+        var partialRevealage: SCNNode?
     }
 
     let scene: SCNScene
@@ -268,12 +302,16 @@ final class CADViewportSceneSource: @unchecked Sendable {
             opaque: passCamera(opaqueExactCameraName, mask: CADViewportCategory.opaqueScene),
             decorations: passCamera(decorationsCameraName, mask: CADViewportCategory.translucentDecorations),
             accumulation: passCamera(accumulationCameraName, mask: CADViewportCategory.translucentAccumulation),
-            revealage: passCamera(revealageCameraName, mask: CADViewportCategory.translucentRevealage))
+            revealage: passCamera(revealageCameraName, mask: CADViewportCategory.translucentRevealage),
+            partialDecorations: passCamera(partialDecorationsCameraName, mask: CADViewportCategory.partialExactDecorations))
         let mesh = Cameras(
             opaque: camera,
             decorations: passCamera(decorationsMeshCameraName, mask: CADViewportCategory.translucentMeshDecorations),
             accumulation: passCamera(accumulationMeshCameraName, mask: CADViewportCategory.translucentMeshAccumulation),
-            revealage: passCamera(revealageMeshCameraName, mask: CADViewportCategory.translucentMeshRevealage))
+            revealage: passCamera(revealageMeshCameraName, mask: CADViewportCategory.translucentMeshRevealage),
+            partialDecorations: passCamera(partialDecorationsMeshCameraName, mask: CADViewportCategory.partialMeshDecorations),
+            partialAccumulation: passCamera(partialAccumulationMeshCameraName, mask: CADViewportCategory.partialMeshAccumulation),
+            partialRevealage: passCamera(partialRevealageMeshCameraName, mask: CADViewportCategory.partialMeshRevealage))
         let probeCamera = passCamera(probeCameraName, mask: CADViewportCategory.probe)
         // No geometry or bounds: these nodes must never change automatic
         // clipping. SceneKit calls a renderer delegate only if the node has
@@ -311,6 +349,10 @@ final class CADViewportSceneSource: @unchecked Sendable {
               let revealage = child(revealageCameraName), let opaqueExact = child(opaqueExactCameraName),
               let decorationsMesh = child(decorationsMeshCameraName), let accumulationMesh = child(accumulationMeshCameraName),
               let revealageMesh = child(revealageMeshCameraName), let probeCamera = child(probeCameraName),
+              let partialDecorations = child(partialDecorationsCameraName),
+              let partialDecorationsMesh = child(partialDecorationsMeshCameraName),
+              let partialAccumulationMesh = child(partialAccumulationMeshCameraName),
+              let partialRevealageMesh = child(partialRevealageMeshCameraName),
               let probeNode = scene.rootNode.childNode(withName: probeName, recursively: true) else { return nil }
         var fieldNodes: [SCNNode] = []
         for (_, name, _) in fieldNodeNames {
@@ -331,17 +373,20 @@ final class CADViewportSceneSource: @unchecked Sendable {
         for (node, delegate) in zip(fieldNodes, delegates) { attach(delegate, to: node) }
         return CADViewportSceneSource(
             scene: scene, camera: camera,
-            exact: Cameras(opaque: opaqueExact, decorations: decorations, accumulation: accumulation, revealage: revealage),
+            exact: Cameras(opaque: opaqueExact, decorations: decorations, accumulation: accumulation, revealage: revealage,
+                           partialDecorations: partialDecorations),
             mesh: Cameras(opaque: camera, decorations: decorationsMesh, accumulation: accumulationMesh,
-                          revealage: revealageMesh),
+                          revealage: revealageMesh, partialDecorations: partialDecorationsMesh,
+                          partialAccumulation: partialAccumulationMesh, partialRevealage: partialRevealageMesh),
             probeCamera: probeCamera, probe: probe, field: state, fieldDelegates: delegates, delegateNodes: [probeNode] + fieldNodes)
     }
 
     /// Copies the design camera's projection into each pass camera.
     func synchronizeCameras() {
         guard let source = camera.camera else { return }
+        let partial = [exact.partialDecorations, mesh.partialDecorations, mesh.partialAccumulation, mesh.partialRevealage]
         for node in [exact.opaque, exact.decorations, exact.accumulation, exact.revealage, mesh.decorations,
-                     mesh.accumulation, mesh.revealage, probeCamera] {
+                     mesh.accumulation, mesh.revealage, probeCamera] + partial.compactMap({ $0 }) {
             guard let target = node.camera else { continue }
             if target.fieldOfView != source.fieldOfView { target.fieldOfView = source.fieldOfView }
             if target.projectionDirection != source.projectionDirection { target.projectionDirection = source.projectionDirection }
@@ -417,7 +462,7 @@ final class CADViewportPasses: @unchecked Sendable {
     }
 
     static func sliceLimits(_ job: CADExactJob) -> (seconds: Double, blocks: Int) {
-        sliceLimits(after: job.encoded, small: job.key.translucent || !CADExactCost.shared.isProven(job.costKey))
+        sliceLimits(after: job.encoded, small: job.key.translucent || job.key.partial || !CADExactCost.shared.isProven(job.costKey))
     }
 
     /// Outline coverage slices: budgets double from the first, by count.
@@ -512,10 +557,11 @@ final class CADViewportPasses: @unchecked Sendable {
                     depth: targets.multisampleDepth)
         guard let matrices = source.probe.takeMatrices() else { return nil }
         let revealage = key.translucent && !field.complete
-        if stored?.fits(width: frame.width, height: frame.height, translucent: key.translucent, revealage: revealage) != true {
+        if stored?.fits(width: frame.width, height: frame.height, translucent: key.translucent, revealage: revealage,
+                        partial: key.partial) != true {
             stored = nil
             stored = CADExactTargets(device: device, width: frame.width, height: frame.height, translucent: key.translucent,
-                                     revealage: revealage)
+                                     revealage: revealage, partial: key.partial)
             let bytes = stored?.bytes ?? 0
             count { $0.storedBytes = bytes }
         }
@@ -552,6 +598,8 @@ final class CADViewportPasses: @unchecked Sendable {
             encodeTranslucentSlice(job, slice: slice, clear: clear, commandBuffer: commandBuffer)
         } else {
             encodeOpaqueSlice(job, slice: slice, clear: clear, commandBuffer: commandBuffer)
+            // Partially opaque layers read the opaque depth this slice drew.
+            if job.key.partial { encodePartialSlice(job, slice: slice, clear: clear, commandBuffer: commandBuffer) }
         }
     }
 
@@ -570,8 +618,9 @@ final class CADViewportPasses: @unchecked Sendable {
     }
 
     private func fieldUniforms(_ job: CADExactJob) -> CADFieldResources.Uniforms {
+        // Partially opaque layers take each part's own alpha.
         CADFieldResources.Uniforms(view: job.view, projection: job.projection, height: job.height, lights: job.field.lights,
-                                   alpha: CADTranslucency.alpha, debug: job.field.debug,
+                                   alpha: job.key.translucent ? CADTranslucency.alpha : 1, debug: job.field.debug,
                                    sampleOffsets: job.field.resources.sampleOffsets)
     }
 
@@ -633,7 +682,7 @@ final class CADViewportPasses: @unchecked Sendable {
     private func encodeTranslucentSlice(_ job: CADExactJob, slice: CADSlicePlan.Slice, clear: Bool,
                                         commandBuffer: any MTLCommandBuffer) {
         let layers = job.targets, resources = job.field.resources
-        guard let accumulated = layers.accumulated else { return }
+        guard layers.accumulated != nil else { return }
         var uniforms = fieldUniforms(job)
         let samples = CADFieldResources.sampleCount
         let pass = MTLRenderPassDescriptor()
@@ -670,6 +719,73 @@ final class CADViewportPasses: @unchecked Sendable {
             }
         }
         encoder.endEncoding()
+        encodeAccumulation(job, draws: job.draws, slice: slice, clear: clear, opaqueDepth: nil, commandBuffer: commandBuffer)
+    }
+
+    /// Partially opaque parts of shaded and edge displays: the depth of their
+    /// nearest entering crossings (for their edges), and the transmittance
+    /// and accumulated color of their crossings nearer than the stored
+    /// opaque depth, which this slice drew first.
+    private func encodePartialSlice(_ job: CADExactJob, slice: CADSlicePlan.Slice, clear: Bool,
+                                    commandBuffer: any MTLCommandBuffer) {
+        let layers = job.targets, resources = job.field.resources, draws = job.partialDraws
+        guard let partialDepth = layers.partialDepth, let revealage = layers.revealage else { return }
+        var uniforms = fieldUniforms(job)
+        let samples = CADFieldResources.sampleCount, depthFormat = CADFieldResources.depthFormat
+        let marching = slice.covered > 0 && !draws.isEmpty
+        let nearest = MTLRenderPassDescriptor()
+        nearest.depthAttachment.texture = partialDepth
+        nearest.depthAttachment.loadAction = clear ? .clear : .load
+        nearest.depthAttachment.clearDepth = 0
+        nearest.depthAttachment.storeAction = .store
+        guard let visibility = commandBuffer.makeRenderCommandEncoder(descriptor: nearest) else { return }
+        visibility.label = "RAD exact partial opacity depth"
+        if marching, let pipeline = try? resources.pipeline(.visibility, colors: [], depth: depthFormat, samples: samples) {
+            visibility.setVertexBytes(&uniforms, length: MemoryLayout<CADFieldResources.Uniforms>.stride, index: 1)
+            visibility.setFragmentBytes(&uniforms, length: MemoryLayout<CADFieldResources.Uniforms>.stride, index: 1)
+            visibility.setFrontFacing(.counterClockwise)
+            visibility.setRenderPipelineState(pipeline)
+            visibility.setDepthStencilState(resources.depthWrite)
+            visibility.setCullMode(.back)
+            encodeDraws(draws, resources: resources, slice: slice, width: job.width, height: job.height, encoder: visibility)
+        }
+        visibility.endEncoding()
+        let transmittance = MTLRenderPassDescriptor()
+        transmittance.colorAttachments[0].texture = revealage
+        transmittance.colorAttachments[0].loadAction = clear ? .clear : .load
+        transmittance.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 1, blue: 1, alpha: 1)
+        transmittance.colorAttachments[0].storeAction = .store
+        transmittance.depthAttachment.texture = layers.depth
+        transmittance.depthAttachment.loadAction = .load
+        transmittance.depthAttachment.storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: transmittance) else { return }
+        encoder.label = "RAD exact partial opacity transmittance"
+        if marching, let pipeline = try? resources.pipeline(.revealageTested, colors: [.r16Float], depth: depthFormat,
+                                                            samples: samples) {
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<CADFieldResources.Uniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<CADFieldResources.Uniforms>.stride, index: 1)
+            encoder.setFrontFacing(.counterClockwise)
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setDepthStencilState(resources.depthRead)
+            encoder.setCullMode(.none)
+            encodeDraws(draws, resources: resources, slice: slice, width: job.width, height: job.height, encoder: encoder)
+        }
+        encoder.endEncoding()
+        encodeAccumulation(job, draws: marching ? draws : [], slice: slice, clear: clear, opaqueDepth: layers.depth,
+                           commandBuffer: commandBuffer)
+    }
+
+    /// Accumulated color of a slice's translucent or partially opaque
+    /// crossings, per tile in an atlas whose viewports place each tile on its
+    /// own cell, resolved and copied into the stored accumulation. With
+    /// `opaqueDepth`, each cell first takes its pixels' stored opaque depth,
+    /// which the crossings must be nearer than.
+    private func encodeAccumulation(_ job: CADExactJob, draws: [CADFieldDraw], slice: CADSlicePlan.Slice, clear: Bool,
+                                    opaqueDepth: (any MTLTexture)?, commandBuffer: any MTLCommandBuffer) {
+        let layers = job.targets, resources = job.field.resources
+        guard let accumulated = layers.accumulated else { return }
+        var uniforms = fieldUniforms(job)
+        let samples = CADFieldResources.sampleCount
         if clear {
             // Pixels no slice reaches accumulate nothing.
             let reset = MTLRenderPassDescriptor()
@@ -679,8 +795,11 @@ final class CADViewportPasses: @unchecked Sendable {
             reset.colorAttachments[0].storeAction = .store
             commandBuffer.makeRenderCommandEncoder(descriptor: reset)?.endEncoding()
         }
-        guard slice.covered > 0, !slice.rects.isEmpty,
-              let pipeline = try? resources.pipeline(.accumulation, colors: [.rgba16Float], depth: .invalid, samples: samples)
+        let mode: CADFieldResources.Mode = opaqueDepth == nil ? .accumulation : .accumulationTested
+        guard slice.covered > 0, !slice.rects.isEmpty, !draws.isEmpty,
+              let pipeline = try? resources.pipeline(mode, colors: [.rgba16Float],
+                                                     depth: opaqueDepth == nil ? .invalid : CADFieldResources.depthFormat,
+                                                     samples: samples)
         else { return }
         // Rectangle i occupies an atlas row of its own, at its height.
         var offsets: [Int] = [], atlasWidth = 1, atlasHeight = 0
@@ -693,16 +812,44 @@ final class CADViewportPasses: @unchecked Sendable {
               let multisample = targets.atlas(.rgba16Float, width: atlasWidth, height: atlasHeight, multisample: true),
               let resolved = targets.atlas(.rgba16Float, width: atlasWidth, height: atlasHeight, multisample: false) else { return }
         let accumulation = restrictedPass(resolved, width: atlasWidth, height: atlasHeight, multisample: multisample)
+        func cell(_ index: Int) -> SIMD2<Int32> { SIMD2(0, Int32(offsets[index])) }
+        if opaqueDepth != nil {
+            guard let depth = targets.atlas(CADFieldResources.depthFormat, width: atlasWidth, height: atlasHeight,
+                                            multisample: true) else { return }
+            accumulation.depthAttachment.texture = depth
+            accumulation.depthAttachment.loadAction = .clear
+            accumulation.depthAttachment.clearDepth = 0
+            accumulation.depthAttachment.storeAction = .dontCare
+        }
         guard let layer = commandBuffer.makeRenderCommandEncoder(descriptor: accumulation) else { return }
-        layer.label = "RAD exact accumulation"
+        layer.label = opaqueDepth == nil ? "RAD exact accumulation" : "RAD exact partial opacity accumulation"
+        if let opaqueDepth,
+           let copy = try? exactPipelines.pipeline(.copyDepth, color: .rgba16Float, depth: CADFieldResources.depthFormat,
+                                                   samples: samples) {
+            layer.setRenderPipelineState(copy)
+            layer.setDepthStencilState(exactPipelines.depthAlways)
+            layer.setCullMode(.none)
+            layer.setFragmentTexture(opaqueDepth, index: 2)
+            for (index, rect) in slice.rects.enumerated() {
+                let at = cell(index)
+                let width = Int(rect.z - rect.x), height = Int(rect.w - rect.y)
+                layer.setViewport(MTLViewport(originX: Double(at.x), originY: Double(at.y), width: Double(width),
+                                              height: Double(height), znear: 0, zfar: 1))
+                layer.setScissorRect(MTLScissorRect(x: Int(at.x), y: Int(at.y), width: width, height: height))
+                // Frame pixel minus atlas pixel.
+                var offset = SIMD2<Int32>(rect.x - at.x, rect.y - at.y)
+                layer.setFragmentBytes(&offset, length: MemoryLayout<SIMD2<Int32>>.stride, index: 0)
+                layer.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
+            layer.setDepthStencilState(resources.depthRead)
+        }
         layer.setRenderPipelineState(pipeline)
         layer.setCullMode(.none)
         layer.setFrontFacing(.counterClockwise)
         layer.setVertexBytes(&uniforms, length: MemoryLayout<CADFieldResources.Uniforms>.stride, index: 1)
         layer.setFragmentBytes(&uniforms, length: MemoryLayout<CADFieldResources.Uniforms>.stride, index: 1)
-        func cell(_ index: Int) -> SIMD2<Int32> { SIMD2(0, Int32(offsets[index])) }
         let width = Double(job.width), height = Double(job.height)
-        resources.encode(job.draws, rects: slice.rects, viewport: { rect, index in
+        resources.encode(draws, rects: slice.rects, viewport: { rect, index in
             let at = cell(index)
             return MTLViewport(originX: Double(at.x - rect.x), originY: Double(at.y - rect.y), width: width, height: height,
                                znear: 0, zfar: 1)
@@ -847,6 +994,7 @@ final class CADViewportPasses: @unchecked Sendable {
         let exactComplete = composite != nil && frame.field?.complete == true
         source.field.begin(composite)
         var translucentTargets: (decorations: any MTLTexture, accumulated: any MTLTexture, revealage: any MTLTexture)?
+        var partialTargets: PartialTargets?
         if frame.translucent {
             guard let decorations = targets.decorations(), let accumulated = targets.accumulated(),
                   let revealage = targets.revealage(), let half4 = targets.multisampleHalf4(),
@@ -863,12 +1011,45 @@ final class CADViewportPasses: @unchecked Sendable {
             }
             translucentTargets = (decorations, accumulated, revealage)
         } else {
+            // Mesh frames draw partially opaque faces' accumulation and
+            // transmittance in two more scene passes. SceneKit starts at most
+            // three renders before an earlier render's command buffer
+            // completes, so the opaque scene and edges go first in a buffer
+            // of their own. Exact frames store those layers instead.
+            let meshPartial = frame.partialOpacity && composite == nil
+            let early = meshPartial ? commandBuffer.commandQueue.makeCommandBuffer() : nil
+            early?.label = "\(commandBuffer.label ?? "RAD frame") opaque scene"
             let background = frame.palette.background
-            renderScene(renderer, camera: cameras.opaque, viewport: viewport, commandBuffer: commandBuffer,
+            renderScene(renderer, camera: cameras.opaque, viewport: viewport, commandBuffer: early ?? commandBuffer,
                         color: targets.multisampleColor, resolve: target,
                         clear: MTLClearColor(red: Double(background.x), green: Double(background.y),
                                              blue: Double(background.z), alpha: Double(background.w)),
                         depth: targets.multisampleDepth)
+            if frame.partialOpacity {
+                // Partially opaque parts' edges, occluded by the nearest solid.
+                var decorations: (any MTLTexture)?
+                if frame.partialEdges, let edges = targets.decorations() {
+                    renderScene(renderer, camera: cameras.partialDecorations, viewport: viewport,
+                                commandBuffer: early ?? commandBuffer, color: targets.multisampleColor, resolve: edges,
+                                clear: MTLClearColor(), depth: targets.multisampleDepth)
+                    decorations = edges
+                }
+                early?.commit()
+                var layers = PartialTargets(decorations: decorations)
+                // Their faces accumulate only where no opaque solid is nearer.
+                if meshPartial, let accumulation = cameras.partialAccumulation, let transmittance = cameras.partialRevealage,
+                   let accumulated = targets.accumulated(), let revealage = targets.revealage(),
+                   let half4 = targets.multisampleHalf4(), let half1 = targets.multisampleHalf1() {
+                    renderScene(renderer, camera: accumulation, viewport: viewport, commandBuffer: commandBuffer,
+                                color: half4, resolve: accumulated, clear: MTLClearColor(), depth: targets.multisampleDepth)
+                    renderScene(renderer, camera: transmittance, viewport: viewport, commandBuffer: commandBuffer,
+                                color: half1, resolve: revealage, clear: MTLClearColor(red: 1, green: 1, blue: 1, alpha: 1),
+                                depth: targets.multisampleDepth)
+                    layers.accumulated = accumulated
+                    layers.revealage = revealage
+                }
+                partialTargets = layers
+            }
         }
         let matched = source.field.end()
         let matrices = source.probe.takeMatrices()
@@ -902,7 +1083,12 @@ final class CADViewportPasses: @unchecked Sendable {
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<HighlightUniforms>.stride, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             encoder.endEncoding()
-        } else if let horizontal {
+            return matched
+        }
+        if let partialTargets {
+            encodePartialComposite(partialTargets, exact: composite?.layers, into: target, commandBuffer: commandBuffer)
+        }
+        if let horizontal {
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = target
             pass.colorAttachments[0].loadAction = .load
@@ -919,6 +1105,42 @@ final class CADViewportPasses: @unchecked Sendable {
             encoder.endEncoding()
         }
         return matched
+    }
+
+    /// Partially opaque parts' scene-pass layers: their edges, and in mesh
+    /// frames their accumulated color and transmittance.
+    private struct PartialTargets {
+        var decorations: (any MTLTexture)?
+        var accumulated: (any MTLTexture)?
+        var revealage: (any MTLTexture)?
+    }
+
+    /// Partially opaque faces (from scene passes or stored exact layers) and
+    /// their edges, premultiplied over the opaque scene resolved in `target`.
+    private func encodePartialComposite(_ layers: PartialTargets, exact: CADExactTargets?, into target: any MTLTexture,
+                                        commandBuffer: any MTLCommandBuffer) {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .load
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        encoder.label = "RAD partial opacity composite"
+        encoder.setRenderPipelineState(pipelines.partialComposite)
+        var rect = SIMD4<Float>(-1, -1, 1, 1)
+        encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+        let exactAccumulated = exact?.partial == true ? exact?.accumulated : nil
+        let exactRevealage = exact?.partial == true ? exact?.revealage : nil
+        encoder.setFragmentTexture(layers.accumulated ?? pipelines.empty, index: 0)
+        encoder.setFragmentTexture(layers.revealage ?? pipelines.empty, index: 1)
+        encoder.setFragmentTexture(layers.decorations ?? pipelines.empty, index: 2)
+        encoder.setFragmentTexture(exactAccumulated ?? pipelines.empty, index: 3)
+        encoder.setFragmentTexture(exactRevealage ?? pipelines.emptyMultisample, index: 4)
+        var present = SIMD4<UInt32>(layers.accumulated != nil && layers.revealage != nil ? 1 : 0,
+                                    exactAccumulated != nil && exactRevealage != nil ? 1 : 0,
+                                    layers.decorations != nil ? 1 : 0, 0)
+        encoder.setFragmentBytes(&present, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
     }
 
     private func renderScene(_ renderer: SCNRenderer, camera: SCNNode, viewport: CGRect, commandBuffer: any MTLCommandBuffer,
@@ -1250,8 +1472,10 @@ final class CADViewportPasses: @unchecked Sendable {
         let horizontal: any MTLRenderPipelineState
         let overlay: any MTLRenderPipelineState
         let translucentComposite: any MTLRenderPipelineState
+        let partialComposite: any MTLRenderPipelineState
         let coverage: any MTLRenderPipelineState
         let empty: any MTLTexture
+        let emptyMultisample: any MTLTexture
 
         private static let lock = NSLock()
         private static var cache: [UInt64: Pipelines] = [:]
@@ -1302,8 +1526,8 @@ final class CADViewportPasses: @unchecked Sendable {
             coverage = try pipeline("cad_quad", "cad_stored_coverage", format: .rgba8Unorm, samples: samples, blend: maximum)
             contour = try pipeline("cad_quad", "cad_contour", format: .rgba8Unorm, blend: maximum)
             horizontal = try pipeline("cad_quad", "cad_highlight_horizontal", format: .rgba16Float)
-            // Premultiplied highlight layers over the resolved scene.
-            overlay = try pipeline("cad_quad", "cad_highlight_overlay", format: CADViewportPasses.colorFormat) { attachment in
+            // Premultiplied layers over the resolved scene.
+            let over: (MTLRenderPipelineColorAttachmentDescriptor) -> Void = { attachment in
                 attachment.isBlendingEnabled = true
                 attachment.rgbBlendOperation = .add
                 attachment.alphaBlendOperation = .add
@@ -1312,14 +1536,24 @@ final class CADViewportPasses: @unchecked Sendable {
                 attachment.sourceAlphaBlendFactor = .one
                 attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
             }
+            overlay = try pipeline("cad_quad", "cad_highlight_overlay", format: CADViewportPasses.colorFormat, blend: over)
+            partialComposite = try pipeline("cad_quad", "cad_partial_composite", format: CADViewportPasses.colorFormat, blend: over)
             translucentComposite = try pipeline("cad_quad", "cad_translucent_composite", format: CADViewportPasses.colorFormat)
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 1, height: 1, mipmapped: false)
             descriptor.usage = .shaderRead
             descriptor.storageMode = .private
-            guard let empty = device.makeTexture(descriptor: descriptor) else {
+            let multisample = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: 1, height: 1,
+                                                                       mipmapped: false)
+            multisample.textureType = .type2DMultisample
+            multisample.sampleCount = CADFieldResources.sampleCount
+            multisample.usage = [.renderTarget, .shaderRead]
+            multisample.storageMode = .private
+            guard let empty = device.makeTexture(descriptor: descriptor),
+                  let emptyMultisample = device.makeTexture(descriptor: multisample) else {
                 throw RADError.message("RAD could not allocate viewport resources.")
             }
             self.empty = empty
+            self.emptyMultisample = emptyMultisample
         }
     }
 
@@ -1534,6 +1768,40 @@ final class CADViewportPasses: @unchecked Sendable {
             float scale = cad_scale(u);
             float4 highlight = cad_highlight(cad_distances(center - u.highlightArea.xy, horizontal, scale, u), scale, u);
             result = float4(highlight.rgb + result.rgb * (1.0f - highlight.a), result.a);
+        }
+        return result;
+    }
+
+    // Partially opaque faces of shaded and edge displays: the weighted
+    // average of their accumulated colors, covering by their combined
+    // transmittance, and their edges, premultiplied over the opaque scene.
+    // `present`: scene-pass layers, stored exact layers, edges.
+    fragment float4 cad_partial_composite(CADQuadOut in [[stage_in]],
+                                          texture2d<float, access::read> accumulated [[texture(0)]],
+                                          texture2d<float, access::read> revealage [[texture(1)]],
+                                          texture2d<float, access::read> decorations [[texture(2)]],
+                                          texture2d<float, access::read> exactAccumulated [[texture(3)]],
+                                          texture2d_ms<float, access::read> exactRevealage [[texture(4)]],
+                                          constant uint4 &present [[buffer(0)]]) {
+        uint2 center = uint2(in.position.xy);
+        float4 sum = float4(0.0f);
+        float reveal = 1.0f;
+        if (present.x != 0u) {
+            sum += accumulated.read(center);
+            reveal *= saturate(revealage.read(center).r);
+        }
+        if (present.y != 0u) {
+            sum += exactAccumulated.read(center);
+            uint samples = exactRevealage.get_num_samples();
+            float stored = 0.0f;
+            for (uint sample = 0; sample < samples; ++sample) stored += exactRevealage.read(center, sample).r;
+            reveal *= saturate(stored / float(max(samples, 1u)));
+        }
+        float coverage = 1.0f - reveal;
+        float4 result = float4(sum.rgb / max(sum.a, 1.0e-5f) * coverage, coverage);
+        if (present.z != 0u) {
+            float4 decoration = decorations.read(center);
+            result = decoration + result * (1.0f - saturate(decoration.a));
         }
         return result;
     }

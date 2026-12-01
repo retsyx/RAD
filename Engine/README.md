@@ -212,10 +212,12 @@ result.add(sphere(3, center=(30, 0, 9)), id="knob", name="Knob")
   disconnected pieces is still one body, with a warning.
 - `Assembly.add(shape, id=None, name=None, color=None, print_down=None, at=None,
   reference=None)` adds a part, `folder(name, …)` a child assembly and
-  `add_assembly(assembly)` grafts one. `color` is `(r, g, b)` in 0..1 or
-  `"#RRGGBB"`; colors, `print_down` and `reference` pass to descendants and
-  attach to physical parts only. `at` is a rigid placement (a 4×4 matrix or
-  `Placement(translate=…, rotate=(angle, axis))`) composed from the root down.
+  `add_assembly(assembly)` grafts one. `color` is `(r, g, b)` or `(r, g, b, a)`
+  in 0..1, or `"#RRGGBB"`; `a` is the part's display opacity, and a part's
+  `color` record carries `alpha` only below 1. Colors, `print_down` and
+  `reference` pass to descendants and attach to physical parts only. `at` is
+  a rigid placement (a 4×4 matrix or `Placement(translate=…, rotate=(angle,
+  axis))`) composed from the root down.
 
 - `polygon(points)` checks its outline in the kernel when it is called: one
   that crosses, touches or overlaps itself raises `SDFError` at that line,

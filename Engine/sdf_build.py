@@ -346,11 +346,12 @@ def run_program(script, printing=False, assets=None):
 # ------------------------------------------------------------------ results
 
 def validate_part_color(color):
-    """Validate the opaque sRGB metadata shared by previews and saved parts."""
-    if (not isinstance(color, dict) or set(color) != {"red", "green", "blue"}
+    """Validate the sRGB color and optional alpha opacity shared by previews and saved parts."""
+    if (not isinstance(color, dict) or not {"red", "green", "blue"} <= set(color) <= {"red", "green", "blue", "alpha"}
             or any(isinstance(value, bool) or not isinstance(value, (int, float))
                    or not 0 <= value <= 1 or not math.isfinite(value) for value in color.values())):
-        raise ModelError("Part colors must contain finite sRGB red, green and blue values between 0 and 1.")
+        raise ModelError("Part colors must contain finite sRGB red, green and blue values, "
+                         "with an optional alpha, between 0 and 1.")
     return color
 
 
@@ -523,6 +524,9 @@ def _assembly_result(root):
             leaf = {"id": identity, "name": name or f"Part {index + 1}", "solidIndices": [index], "children": None}
             if color is not None:
                 leaf["color"] = {"red": color[0], "green": color[1], "blue": color[2]}
+                # Opaque colors keep their three-component metadata.
+                if len(color) == 4:
+                    leaf["color"]["alpha"] = color[3]
             if not identity.startswith(FOLDER_PREFIXES):
                 return leaf
             # Folder identities stay folders; the physical part becomes their body.

@@ -176,6 +176,9 @@ struct CADFieldInstance: Sendable, Equatable {
     var model: simd_float4x4
     var albedo: SIMD3<Float>
     var emission: SIMD3<Float>
+    /// The part's color alpha in shaded and edge displays; below 1 the part
+    /// is drawn over the opaque layers.
+    var alpha: Float = 1
 }
 
 /// The exact faces a frame shows. Without it, field parts draw their meshes.
@@ -204,10 +207,11 @@ struct CADFieldDraw {
 
 /// Immutable GPU buffers and pipelines for one preview's field geometry.
 final class CADFieldResources: @unchecked Sendable {
-    /// Exact passes: stored geometry (opaque), translucent layers, and
-    /// highlight outline coverage.
+    /// Exact passes: stored geometry (opaque), translucent layers, highlight
+    /// outline coverage, and partially opaque parts' layers, depth tested
+    /// against the stored opaque depth.
     enum Mode: Int, CaseIterable, Sendable {
-        case geometry, visibility, accumulation, revealage, mask
+        case geometry, visibility, accumulation, revealage, mask, accumulationTested, revealageTested
     }
 
     static let metalness: Float = 0.28
@@ -270,6 +274,8 @@ final class CADFieldResources: @unchecked Sendable {
         _ = try pipeline(.revealage, colors: [.r16Float], depth: Self.depthFormat, samples: samples)
         _ = try pipeline(.accumulation, colors: [.rgba16Float], depth: .invalid, samples: samples)
         _ = try pipeline(.mask, colors: [.rgba8Unorm], depth: .invalid, samples: samples)
+        _ = try pipeline(.revealageTested, colors: [.r16Float], depth: Self.depthFormat, samples: samples)
+        _ = try pipeline(.accumulationTested, colors: [.rgba16Float], depth: Self.depthFormat, samples: samples)
     }
 
     deinit {
@@ -292,6 +298,8 @@ final class CADFieldResources: @unchecked Sendable {
         case .accumulation: fragment = "cad_field_accumulate"
         case .revealage: fragment = "cad_field_revealage"
         case .mask: fragment = "cad_field_mask"
+        case .accumulationTested: fragment = "cad_field_accumulate_tested"
+        case .revealageTested: fragment = "cad_field_revealage_tested"
         }
         descriptor.fragmentFunction = library.makeFunction(name: fragment)
         guard descriptor.vertexFunction != nil, descriptor.fragmentFunction != nil else {
@@ -307,7 +315,7 @@ final class CADFieldResources: @unchecked Sendable {
             case .visibility:
                 // Shares a pass with the transmittance layers' target.
                 attachment.writeMask = []
-            case .accumulation:
+            case .accumulation, .accumulationTested:
                 // Premultiplied color and alpha add, independent of order.
                 attachment.isBlendingEnabled = true
                 attachment.rgbBlendOperation = .add
@@ -316,7 +324,7 @@ final class CADFieldResources: @unchecked Sendable {
                 attachment.destinationRGBBlendFactor = .one
                 attachment.sourceAlphaBlendFactor = .one
                 attachment.destinationAlphaBlendFactor = .one
-            case .revealage:
+            case .revealage, .revealageTested:
                 // Each crossing multiplies the remaining transmittance.
                 attachment.isBlendingEnabled = true
                 attachment.rgbBlendOperation = .add
@@ -398,7 +406,8 @@ final class CADFieldResources: @unchecked Sendable {
         init(_ instance: CADFieldInstance, shell: Float, contacts: [Contact] = []) {
             worldFromPart = instance.model
             partFromWorld = instance.model.inverse
-            albedo = SIMD4(instance.albedo, 1)
+            // The shaders' layer alpha is the pass's times the part's.
+            albedo = SIMD4(instance.albedo, instance.alpha)
             emission = SIMD4(instance.emission, 0)
             material = SIMD4(CADFieldResources.metalness, CADFieldResources.roughness, shell, 0)
             let used = contacts.prefix(CADFieldResources.maximumContacts)
@@ -1113,7 +1122,7 @@ fragment CADFieldLayerOut cad_field_accumulate(CADFieldVarying in [[stage_in]], 
     const CADFieldResult r = cad_field_surface(in, u, instance, w, front ? 1.0f : -1.0f, true, traced);
     if (r.mask == 0 || r.shaded == CAD_FIELD_NONE) discard_fragment();
     CADFieldLayerOut out;
-    out.color = float4(cad_field_color(r, front, instance, u, traced), 1.0f) * u.projection.z;
+    out.color = float4(cad_field_color(r, front, instance, u, traced), 1.0f) * (u.projection.z * instance.albedo.w);
     out.mask = r.mask;
     return out;
 }
@@ -1127,7 +1136,55 @@ fragment CADFieldLayerOut cad_field_revealage(CADFieldVarying in [[stage_in]], b
     const CADFieldResult r = cad_field_surface(in, u, instance, w, front ? 1.0f : -1.0f, true, traced);
     if (r.mask == 0 || r.shaded == CAD_FIELD_NONE) discard_fragment();
     CADFieldLayerOut out;
-    out.color = float4(1.0f - u.projection.z);
+    out.color = float4(1.0f - u.projection.z * instance.albedo.w);
+    out.mask = r.mask;
+    return out;
+}
+
+struct CADFieldTestedLayerOut {
+    float4 color [[color(0)]];
+    float depth [[depth(any)]];
+    uint mask [[sample_mask]];
+};
+
+// A layer crossing's depth for testing against stored opaque depth, offset
+// like stored depth. A back face's exiting crossing lies nearer than its
+// proxy fragment, so these fragments write any depth.
+static float cad_field_layer_depth(thread const CADFieldResult &r, bool front, constant CADFieldInstance &instance,
+                                   constant CADFieldUniforms &u, float rasterized, float halfPixel) {
+    const float4 clip = u.viewProjection * (instance.worldFromPart * float4(r.position, 1.0f));
+    const float d = clip.z / clip.w;
+    return (front ? min(d, rasterized) : d) - halfPixel;
+}
+
+// Partially opaque parts of shaded and edge displays: each crossing as in
+// the translucent layers, where it is nearer than the stored opaque depth.
+fragment CADFieldTestedLayerOut cad_field_accumulate_tested(CADFieldVarying in [[stage_in]], bool front [[front_facing]],
+                                                            constant CADFieldUniforms &u [[buffer(1)]],
+                                                            constant CADFieldInstance &instance [[buffer(2)]],
+                                                            device const uint *w [[buffer(3)]]) {
+    bool traced;
+    const CADFieldResult r = cad_field_surface(in, u, instance, w, front ? 1.0f : -1.0f, true, traced);
+    const float halfPixel = 0.5f * (fabs(dfdx(in.position.z)) + fabs(dfdy(in.position.z)));
+    if (r.mask == 0 || r.shaded == CAD_FIELD_NONE) discard_fragment();
+    CADFieldTestedLayerOut out;
+    out.color = float4(cad_field_color(r, front, instance, u, traced), 1.0f) * (u.projection.z * instance.albedo.w);
+    out.depth = cad_field_layer_depth(r, front, instance, u, in.position.z, halfPixel);
+    out.mask = r.mask;
+    return out;
+}
+
+fragment CADFieldTestedLayerOut cad_field_revealage_tested(CADFieldVarying in [[stage_in]], bool front [[front_facing]],
+                                                           constant CADFieldUniforms &u [[buffer(1)]],
+                                                           constant CADFieldInstance &instance [[buffer(2)]],
+                                                           device const uint *w [[buffer(3)]]) {
+    bool traced;
+    const CADFieldResult r = cad_field_surface(in, u, instance, w, front ? 1.0f : -1.0f, true, traced);
+    const float halfPixel = 0.5f * (fabs(dfdx(in.position.z)) + fabs(dfdy(in.position.z)));
+    if (r.mask == 0 || r.shaded == CAD_FIELD_NONE) discard_fragment();
+    CADFieldTestedLayerOut out;
+    out.color = float4(1.0f - u.projection.z * instance.albedo.w);
+    out.depth = cad_field_layer_depth(r, front, instance, u, in.position.z, halfPixel);
     out.mask = r.mask;
     return out;
 }
@@ -1232,7 +1289,7 @@ final class CADFieldPassState: @unchecked Sendable {
 /// mutable state of its own, so a capture's copy attaches a fresh delegate
 /// with its own state.
 final class CADFieldPassDelegate: NSObject, SCNNodeRendererDelegate, @unchecked Sendable {
-    enum Pass: Sendable { case opaque, visibility, accumulation, revealage }
+    enum Pass: Sendable { case opaque, visibility, accumulation, revealage, partialVisibility }
 
     let pass: Pass
     let state: CADFieldPassState

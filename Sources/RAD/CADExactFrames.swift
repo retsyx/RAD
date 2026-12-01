@@ -6,13 +6,16 @@ import simd
 /// frame size, the visible exact solids and their placements, their GPU
 /// resources, the display mode and diagnostics. A newer frame with the same
 /// key composites the stored layers; any other key draws them again.
-/// Translucent layers bake their colors, so colors belong to their key.
+/// Translucent layers bake their colors, so colors belong to their key, as
+/// do the colors and opacity of partially opaque parts in shaded and edge
+/// displays.
 struct CADExactKey: Equatable, @unchecked Sendable {
     struct Instance: Equatable, Sendable {
         var solid: Int
         var model: simd_float4x4
         var albedo = SIMD3<Float>.zero
         var emission = SIMD3<Float>.zero
+        var alpha: Float = 1
     }
 
     var camera: simd_float4x4
@@ -25,6 +28,10 @@ struct CADExactKey: Equatable, @unchecked Sendable {
     var translucent: Bool
     var complete: Bool
     var debug: Int
+
+    /// Shaded and edge displays with partially opaque parts also store those
+    /// parts' transmittance, accumulated color and nearest depth.
+    var partial: Bool { !translucent && instances.contains { $0.alpha < 1 } }
 
     /// Whether a scene pass with `view` and `projection` draws the view of
     /// layers drawn with `view0` and `projection0`. Depth ranges may differ:
@@ -46,10 +53,14 @@ extension CADExactKey {
     }
 
     /// The key's solids: opaque layers store parts, not colors, so selection
-    /// and color changes composite them again; translucent layers bake colors.
+    /// and color changes composite them again; translucent layers bake
+    /// colors, and so do partially opaque parts' layers, with their alpha.
+    /// The translucent display ignores parts' alpha.
     static func instances(_ instances: [CADFieldInstance], translucent: Bool) -> [Instance] {
         instances.map {
             translucent ? Instance(solid: $0.solid, model: $0.model, albedo: $0.albedo, emission: $0.emission)
+                : $0.alpha < 1 ? Instance(solid: $0.solid, model: $0.model, albedo: $0.albedo, emission: $0.emission,
+                                          alpha: $0.alpha)
                 : Instance(solid: $0.solid, model: $0.model)
         }
     }
@@ -59,19 +70,23 @@ extension CADExactKey {
 /// first needs them. Opaque frames store each sample's normal, part and
 /// depth; translucent frames store visibility depth, transmittance (only
 /// while some visible solid draws its display mesh) and resolved
-/// accumulated color.
+/// accumulated color. Opaque frames with partially opaque parts also store
+/// those parts' nearest depth, transmittance and resolved accumulated color.
 final class CADExactTargets: @unchecked Sendable {
     let width: Int
     let height: Int
     let translucent: Bool
+    let partial: Bool
     /// Opaque: geometry depth; translucent: visibility depth.
     let depth: any MTLTexture
     let normal: (any MTLTexture)?
     let part: (any MTLTexture)?
+    /// Partially opaque parts' nearest entering crossings.
+    let partialDepth: (any MTLTexture)?
     let revealage: (any MTLTexture)?
     let accumulated: (any MTLTexture)?
 
-    init?(device: any MTLDevice, width: Int, height: Int, translucent: Bool, revealage: Bool) {
+    init?(device: any MTLDevice, width: Int, height: Int, translucent: Bool, revealage: Bool, partial: Bool = false) {
         func make(_ format: MTLPixelFormat, multisample: Bool = true) -> (any MTLTexture)? {
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height,
                                                                       mipmapped: false)
@@ -87,10 +102,12 @@ final class CADExactTargets: @unchecked Sendable {
         self.width = width
         self.height = height
         self.translucent = translucent
+        self.partial = partial && !translucent
         self.depth = depth
         if translucent {
             normal = nil
             part = nil
+            partialDepth = nil
             if revealage {
                 guard let texture = make(.r16Float) else { return nil }
                 self.revealage = texture
@@ -105,19 +122,28 @@ final class CADExactTargets: @unchecked Sendable {
             }
             self.normal = normal
             self.part = part
-            self.revealage = nil
-            self.accumulated = nil
+            if self.partial {
+                guard let nearest = make(CADFieldResources.depthFormat), let transmittance = make(.r16Float),
+                      let accumulated = make(.rgba16Float, multisample: false) else { return nil }
+                partialDepth = nearest
+                self.revealage = transmittance
+                self.accumulated = accumulated
+            } else {
+                partialDepth = nil
+                self.revealage = nil
+                self.accumulated = nil
+            }
         }
     }
 
     /// Bytes of GPU memory these layers hold.
     var bytes: Int {
-        [depth, normal, part, revealage, accumulated].compactMap { $0 }.reduce(0) { $0 + $1.allocatedSize }
+        [depth, normal, part, partialDepth, revealage, accumulated].compactMap { $0 }.reduce(0) { $0 + $1.allocatedSize }
     }
 
-    func fits(width: Int, height: Int, translucent: Bool, revealage: Bool) -> Bool {
+    func fits(width: Int, height: Int, translucent: Bool, revealage: Bool, partial: Bool = false) -> Bool {
         self.width == width && self.height == height && self.translucent == translucent
-            && (!revealage || self.revealage != nil)
+            && (!revealage || self.revealage != nil) && self.partial == (partial && !translucent)
     }
 }
 
@@ -255,6 +281,9 @@ final class CADExactCost: @unchecked Sendable {
         var width: Int
         var height: Int
         var translucent: Bool
+        /// Shaded and edge displays with partially opaque parts, which also
+        /// march every crossing of those parts.
+        var partial = false
     }
 
     static let shared = CADExactCost()
@@ -318,7 +347,7 @@ final class CADExactCost: @unchecked Sendable {
     static let smallestRate = 1e-10
 
     private static func initial(_ key: Key) -> Double {
-        key.translucent ? defaultTranslucentRate : defaultOpaqueRate
+        key.translucent || key.partial ? defaultTranslucentRate : defaultOpaqueRate
     }
 
     private func averageRate(_ key: Key) -> Double? {
@@ -431,7 +460,10 @@ final class CADExactJob: @unchecked Sendable {
     let width: Int
     let height: Int
     let targets: CADExactTargets
+    /// Proxy draws of the stored layers: every solid, or with partially
+    /// opaque parts the opaque ones, and those parts in `partialDraws`.
     let draws: [CADFieldDraw]
+    let partialDraws: [CADFieldDraw]
     let costKey: CADExactCost.Key
     var plan: CADSlicePlan
     /// The first slice clears the stored layers.
@@ -446,13 +478,24 @@ final class CADExactJob: @unchecked Sendable {
 
     convenience init(key: CADExactKey, field: CADFieldFrame, view: simd_float4x4, projection: simd_float4x4,
                      width: Int, height: Int, targets: CADExactTargets) {
+        // The translucent display ignores parts' alpha; elsewhere partially
+        // opaque parts leave the opaque layers and their contact curves.
+        let translucent = key.translucent
+        let opaque = field.instances.filter { translucent || $0.alpha >= 1 }.map { instance in
+            var instance = instance
+            instance.alpha = 1
+            return instance
+        }
+        let partial = translucent ? [] : field.instances.filter { $0.alpha < 1 }
         self.init(key: key, field: field, view: view, projection: projection, width: width, height: height, targets: targets,
-                  draws: field.resources.draws(field.instances, view: view, projection: projection, width: width,
-                                               height: height, contacts: !key.translucent))
+                  draws: field.resources.draws(opaque, view: view, projection: projection, width: width,
+                                               height: height, contacts: !translucent),
+                  partialDraws: field.resources.draws(partial, view: view, projection: projection, width: width,
+                                                      height: height, contacts: false))
     }
 
     init(key: CADExactKey, field: CADFieldFrame, view: simd_float4x4, projection: simd_float4x4,
-         width: Int, height: Int, targets: CADExactTargets, draws: [CADFieldDraw]) {
+         width: Int, height: Int, targets: CADExactTargets, draws: [CADFieldDraw], partialDraws: [CADFieldDraw] = []) {
         self.key = key
         self.field = field
         self.view = view
@@ -461,10 +504,12 @@ final class CADExactJob: @unchecked Sendable {
         self.height = height
         self.targets = targets
         self.draws = draws
-        costKey = .init(resources: key.resources, width: width, height: height, translucent: key.translucent)
+        self.partialDraws = partialDraws
+        costKey = .init(resources: key.resources, width: width, height: height, translucent: key.translucent,
+                        partial: key.partial)
         // Translucent layers march every proxy layer of a pixel: smaller blocks.
-        plan = CADSlicePlan(width: width, height: height, rects: draws.map(\.rect),
-                            block: key.translucent ? CADSlicePlan.translucentBlock : CADSlicePlan.block)
+        plan = CADSlicePlan(width: width, height: height, rects: (draws + partialDraws).map(\.rect),
+                            block: key.translucent || key.partial ? CADSlicePlan.translucentBlock : CADSlicePlan.block)
     }
 
     var isComplete: Bool { cleared && plan.isDone && completed == encoded }
@@ -472,7 +517,7 @@ final class CADExactJob: @unchecked Sendable {
 
     /// Pixel rectangles of the proxies of `solids`.
     func rects(of solids: Set<Int>) -> [SIMD4<Int32>?] {
-        draws.filter { solids.contains($0.solid) }.map(\.rect)
+        (draws + partialDraws).filter { solids.contains($0.solid) }.map(\.rect)
     }
 }
 
@@ -538,6 +583,9 @@ struct CADExactComposite: @unchecked Sendable {
         case .revealage:
             guard layers.revealage != nil else { return }
             kind = .revealage
+        case .partialVisibility:
+            guard layers.partialDepth != nil else { return }
+            kind = .nearest
         case .accumulation: return
         }
         guard let pipeline = try? pipelines.pipeline(kind, color: colorFormat, depth: depthFormat, samples: samples) else { return }
@@ -552,6 +600,7 @@ struct CADExactComposite: @unchecked Sendable {
         encoder.setFragmentTexture(layers.part, index: 1)
         encoder.setFragmentTexture(layers.depth, index: 2)
         encoder.setFragmentTexture(layers.revealage, index: 3)
+        encoder.setFragmentTexture(layers.partialDepth, index: 4)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     }
 
@@ -571,7 +620,9 @@ struct CADExactComposite: @unchecked Sendable {
 /// Pipelines that composite stored exact layers inside SceneKit's scene
 /// passes, per device and pass formats. They run per sample.
 final class CADExactPipelines: @unchecked Sendable {
-    enum Kind: String { case opaque, visibility, revealage }
+    /// Composites of stored layers, and `copyDepth`, which loads stored
+    /// opaque depth into a slice's atlas cells.
+    enum Kind: String { case opaque, visibility, revealage, nearest, copyDepth }
 
     let device: any MTLDevice
     let depthAlways: any MTLDepthStencilState
@@ -623,7 +674,7 @@ final class CADExactPipelines: @unchecked Sendable {
         attachment.pixelFormat = color
         switch kind {
         case .opaque: break
-        case .visibility: attachment.writeMask = []
+        case .visibility, .nearest, .copyDepth: attachment.writeMask = []
         case .revealage:
             attachment.isBlendingEnabled = true
             attachment.rgbBlendOperation = .add
@@ -731,6 +782,30 @@ final class CADExactPipelines: @unchecked Sendable {
         if (d <= 0.0f) discard_fragment();
         CADExactDepthOut out;
         out.depth = cad_exact_depth(d, u);
+        return out;
+    }
+
+    // The nearer of the stored opaque and partially opaque depths, for
+    // partially opaque parts' edges.
+    fragment CADExactDepthOut cad_exact_nearest(CADExactQuadOut in [[stage_in]], uint sample [[sample_id]],
+                                                depth2d_ms<float, access::read> depths [[texture(2)]],
+                                                depth2d_ms<float, access::read> partial [[texture(4)]],
+                                                constant CADExactUniforms &u [[buffer(0)]]) {
+        const uint2 p = uint2(in.position.xy);
+        const float d = max(depths.read(p, sample), partial.read(p, sample));
+        if (d <= 0.0f) discard_fragment();
+        CADExactDepthOut out;
+        out.depth = cad_exact_depth(d, u);
+        return out;
+    }
+
+    // A slice tile's stored opaque depth, in its atlas cell (`offset`: the
+    // frame pixel minus the atlas pixel).
+    fragment CADExactDepthOut cad_exact_copyDepth(CADExactQuadOut in [[stage_in]], uint sample [[sample_id]],
+                                                  depth2d_ms<float, access::read> depths [[texture(2)]],
+                                                  constant int2 &offset [[buffer(0)]]) {
+        CADExactDepthOut out;
+        out.depth = depths.read(uint2(int2(in.position.xy) + offset), sample);
         return out;
     }
 
