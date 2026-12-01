@@ -304,6 +304,72 @@ final class ExactFacesTests: XCTestCase {
         XCTAssertLessThan(deviation, 0.75, "the outline is a circle around the exact silhouette")
     }
 
+    /// An Option hover tints the exact part an Option-click toggles and
+    /// outlines its exact silhouette, leaving the other part alone.
+    func testOptionHoverTintsAndOutlinesAnExactPart() async throws {
+        let preview = try await preview("""
+        result = Assembly("Pair", id="pair")
+        result.add(sphere(4, center=(-6, 0, 0)), id="left", name="Left")
+        result.add(sphere(4, center=(6, 0, 0)), id="right", name="Right")
+        """)
+        let width = 480, height = 360
+        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        view.preparesRendererResources = false
+        view.update(mesh: preview, mode: .shaded, grid: false, command: nil, selectedSolids: [], hiddenSolids: [],
+                    projection: .isometric)
+        var prepared = try await view.waitForCaptureResources(until: .now + .seconds(60))
+        XCTAssertTrue(prepared)
+        try view.configureAgentView(named: "front", camera: .init())
+        view.layout()
+        prepared = try await view.waitForCaptureResources(until: .now + .seconds(60))
+        XCTAssertTrue(prepared)
+        func shot() throws -> Pixels {
+            let capture = try CADViewportCapture(view: view, width: width, height: height)
+            XCTAssertNotNil(capture.frame.field)
+            return Pixels(try capture.image())
+        }
+        func pixel(_ position: SCNVector3) -> (x: Int, y: Int) {
+            let point = view.projectPoint(position)
+            return (Int(CGFloat(point.x).rounded()), height - Int(CGFloat(point.y).rounded()))
+        }
+        func warmth(_ pixels: Pixels, _ position: SCNVector3) -> Double {
+            let (x, y) = pixel(position)
+            let color = pixels.rgb(x, y)
+            return color.x - color.z
+        }
+        let right = SCNVector3(6, 0, 0), left = SCNVector3(-6, 0, 0)
+        let before = try shot()
+
+        let cursor = view.projectPoint(right)
+        view.mouseMoved(with: try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved,
+            location: NSPoint(x: CGFloat(cursor.x), y: CGFloat(cursor.y)), modifierFlags: .option, timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 1, clickCount: 0, pressure: 0)))
+        let hovered = try shot()
+        XCTAssertGreaterThan(warmth(hovered, right) - warmth(before, right), 0.15, "the hovered exact part is tinted")
+        XCTAssertLessThan(abs(warmth(hovered, left) - warmth(before, left)), 0.01, "the other part keeps its finish")
+        // The hover outline lies just outside the right sphere's silhouette.
+        let scale = view.agentCaptureMetadata["orthographicScale"] as! Double
+        let radius = 4 / scale * Double(height) / 2
+        let (cx, cy) = pixel(right)
+        var outlined = 0
+        for step in 0..<36 {
+            let angle = Double(step) * 10 * .pi / 180
+            let hit = stride(from: radius - 1, through: radius + 6, by: 0.5).contains { r in
+                let x = cx + Int((r * cos(angle)).rounded()), y = cy - Int((r * sin(angle)).rounded())
+                guard (0..<width).contains(x), (0..<height).contains(y) else { return false }
+                let c = hovered.rgb(x, y), b = before.rgb(x, y)
+                return c.x - c.z > b.x - b.z + 0.2
+            }
+            if hit { outlined += 1 }
+        }
+        XCTAssertGreaterThanOrEqual(outlined, 34, "the hover outline surrounds the exact silhouette")
+
+        view.mouseExited(with: try XCTUnwrap(NSEvent.enterExitEvent(with: .mouseExited, location: NSPoint(x: -1, y: -1),
+            modifierFlags: .option, timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, trackingNumber: 0, userData: nil)))
+        let cleared = try shot()
+        XCTAssertLessThan(abs(warmth(cleared, right) - warmth(before, right)), 0.01)
+    }
+
     // MARK: Captures
 
     /// Independent captures of the same state render identical pixels, and

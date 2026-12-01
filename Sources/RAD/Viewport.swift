@@ -188,6 +188,8 @@ final class CADSceneView: NSView {
     private var selectedPatches = [CADSurfacePatch]()
     private var surfacePatches: CADSurfacePatches?
     private var hoveredFeature: CADViewportPick?
+    /// The part an Option-click would toggle, previewed while Option is held.
+    private var hoveredSolid: Int?
     private var creaseEdges = [CADCreaseEdge]()
     private var creaseProjection: CADCreaseProjection?
     private var cameraProjection: CameraRig.Projection?
@@ -263,8 +265,18 @@ final class CADSceneView: NSView {
     private struct RenderStyle: Equatable {
         var mode: ViewportDisplayMode
         var selected: Set<Int>
+        /// A visible, unselected part under an Option hover.
+        var hovered: Int?
         var hidden: Set<Int>
         var colors: [Int: PartColor]
+
+        init(mode: ViewportDisplayMode, selected: Set<Int>, hovered: Int?, hidden: Set<Int>, colors: [Int: PartColor]) {
+            self.mode = mode
+            self.selected = selected
+            self.hovered = hovered.flatMap { selected.contains($0) || hidden.contains($0) ? nil : $0 }
+            self.hidden = hidden
+            self.colors = colors
+        }
     }
     private var appliedStyle: RenderStyle?
     private var resourcePreparationID = UUID()
@@ -536,7 +548,7 @@ final class CADSceneView: NSView {
         userHiddenSolids = userHidden
         self.omittedSolids = omittedSolids
         if visibilityChanged { creaseProjection = nil }
-        if visibilityChanged || modeChanged { hoveredFeature = nil }
+        if visibilityChanged || modeChanged { hoveredFeature = nil; hoveredSolid = nil }
         var finishes = PartColorState.solidColors(in: mesh?.parts ?? [], overrides: [:])
         finishes.merge(solidColors.filter { (0..<4_096).contains($0.key) && $0.value.isValid },
                        uniquingKeysWith: { _, override in override })
@@ -618,6 +630,7 @@ final class CADSceneView: NSView {
         solidTransforms = next
         solidMatrices = valid ? matrices : [:]
         hoveredFeature = nil
+        hoveredSolid = nil
         creaseProjection = nil
         zoomAnchor = nil
         let sceneMatrices = solidMatrices.mapValues(ViewportRigidTransform.sceneMatrix)
@@ -893,6 +906,7 @@ final class CADSceneView: NSView {
 
     private func resetHighlightResources() {
         hoveredFeature = nil
+        hoveredSolid = nil
         surfacePatches = nil
         patchMasks.removeAll()
         highlightedPatches.removeAll()
@@ -1002,14 +1016,13 @@ final class CADSceneView: NSView {
         if mode != .wireframe, let resources = fieldResources {
             var instances: [CADFieldInstance] = []
             for solid in resources.parts.keys.sorted() where !hiddenSolids.contains(solid) {
-                let selected = selectedSolids.contains(solid)
-                let color = selected ? Self.selectionColor
-                    : assignedColor(for: solid) ?? NSColor(srgbRed: 0.70, green: 0.75, blue: 0.80, alpha: 1)
+                let highlight = partHighlight(selected: selectedSolids.contains(solid), hovered: hoveredPart == solid)
+                let color = highlight ?? assignedColor(for: solid) ?? NSColor(srgbRed: 0.70, green: 0.75, blue: 0.80, alpha: 1)
                 let albedo = CADHighlightPalette.linear(color), glow = CADHighlightPalette.linear(Self.selectionEmission)
                 instances.append(CADFieldInstance(
                     solid: solid, model: ViewportRigidTransform.sceneMatrix(solidMatrices[solid] ?? matrix_identity_double4x4),
                     albedo: SIMD3(albedo.x, albedo.y, albedo.z),
-                    emission: selected ? SIMD3(glow.x, glow.y, glow.z) : .zero))
+                    emission: highlight != nil ? SIMD3(glow.x, glow.y, glow.z) : .zero))
             }
             let visible = solidNodes.keys.filter { !hiddenSolids.contains($0) }.count
             let field = CADFieldFrame(resources: resources, instances: instances, lights: fieldLights,
@@ -1056,17 +1069,25 @@ final class CADSceneView: NSView {
             masks.append(item)
             rectangles.append(project(solidBounds[solid] ?? originalMeshBounds, transform))
         }
-        // Keep the stored coverage of exact parts independent of patch hover.
-        // Touching masks of either kind need separate contours.
+        // Keep the stored coverage of exact parts independent of part and
+        // patch hover. Touching masks of either kind need separate contours.
         func appendBatches() {
             for batch in CADSilhouetteBatching.make(rectangles) {
                 include(batch.rect)
                 frame.batches.append(.init(rect: batch.rect, masks: batch.items.map { masks[$0] }))
             }
+            masks.removeAll(keepingCapacity: true)
+            rectangles.removeAll(keepingCapacity: true)
         }
         appendBatches()
-        masks.removeAll(keepingCapacity: true)
-        rectangles.removeAll(keepingCapacity: true)
+        if let solid = hoveredPart, let mask = partMask(solid) {
+            let transform = model(solid)
+            var item = CADViewportFrame.Mask(buffer: mask, selected: false, model: transform)
+            if let field = frame.field, field.resources.parts[solid] != nil { item.field = (field.resources, solid) }
+            masks.append(item)
+            rectangles.append(project(solidBounds[solid] ?? originalMeshBounds, transform))
+            appendBatches()
+        }
         func appendPatch(_ patch: CADSurfacePatch, selected: Bool) {
             guard !hiddenSolids.contains(patch.solidIndex) else { return }
             let transform = model(patch.solidIndex)
@@ -1115,13 +1136,12 @@ final class CADSceneView: NSView {
 
     @discardableResult
     private func applyStyle() -> Bool {
-        let style = RenderStyle(mode: mode, selected: selectedSolids, hidden: hiddenSolids, colors: solidColors)
+        let style = RenderStyle(mode: mode, selected: selectedSolids, hovered: hoveredSolid, hidden: hiddenSolids, colors: solidColors)
         guard appliedStyle != style else { return false }
         let previous = appliedStyle
         appliedStyle = style
         let translucent = mode == .translucent
         let coloredLegacyWire = !hasOwnedEdges && mode == .wireframe && !solidColors.isEmpty
-        let selectionColor = Self.selectionColor
         for node in edgeNode.childNodes {
             let solid = solidIndex(of: node, prefix: "edges:")
             let hidden = solid.map { hiddenSolids.contains($0) } ?? (!hiddenSolids.isEmpty || coloredLegacyWire)
@@ -1142,11 +1162,17 @@ final class CADSceneView: NSView {
         for node in modelNode.childNodes {
             guard let solid = solidIndex(of: node) else { continue }
             let selected = selectedSolids.contains(solid)
+            let highlight = partHighlight(selected: selected, hovered: style.hovered == solid)
             if let previous, previous.mode == mode,
                previous.selected.contains(solid) == selected,
                previous.hidden.contains(solid) == hiddenSolids.contains(solid),
-               selected || previous.colors[solid] == solidColors[solid],
+               selected || style.hovered == solid || previous.hovered == solid || previous.colors[solid] == solidColors[solid],
                hasOwnedEdges || (previous.hidden.isEmpty == hiddenSolids.isEmpty && previous.colors.isEmpty == solidColors.isEmpty) {
+                // A part hover only retints the existing material.
+                if partHighlight(selected: selected, hovered: previous.hovered == solid) != highlight
+                    || (highlight == nil && previous.colors[solid] != solidColors[solid]) {
+                    tint(node.geometry?.firstMaterial, solid: solid, highlight: highlight)
+                }
                 continue
             }
             // Native analytic wire edges are preferred. Fall back to each
@@ -1160,13 +1186,26 @@ final class CADSceneView: NSView {
             // depth writing and opaque materials when leaving this mode.
             if let material = node.geometry?.firstMaterial { Self.configureFaceMaterial(material, translucent: translucent) }
             for copy in node.childNodes where copy.isHidden == translucent { copy.isHidden = !translucent }
-            node.geometry?.firstMaterial?.diffuse.contents = selected && mode != .wireframe
-                ? selectionColor
-                : assignedColor(for: solid) ?? NSColor(srgbRed: 0.70, green: 0.75, blue: 0.80, alpha: 1)
-            node.geometry?.firstMaterial?.emission.contents = selected && mode != .wireframe
-                ? Self.selectionEmission : NSColor.black
+            tint(node.geometry?.firstMaterial, solid: solid, highlight: highlight)
         }
         return true
+    }
+
+    /// The visible, unselected part under an Option hover.
+    private var hoveredPart: Int? {
+        hoveredSolid.flatMap { selectedSolids.contains($0) || hiddenSolids.contains($0) || solidNodes[$0] == nil ? nil : $0 }
+    }
+
+    /// A selected or hovered part's color in place of its finish. Wireframe
+    /// outlines highlighted parts only.
+    private func partHighlight(selected: Bool, hovered: Bool) -> NSColor? {
+        mode == .wireframe ? nil : selected ? Self.selectionColor : hovered ? Self.hoverColor : nil
+    }
+
+    private func tint(_ material: SCNMaterial?, solid: Int, highlight: NSColor?) {
+        material?.diffuse.contents = highlight
+            ?? assignedColor(for: solid) ?? NSColor(srgbRed: 0.70, green: 0.75, blue: 0.80, alpha: 1)
+        material?.emission.contents = highlight != nil ? Self.selectionEmission : NSColor.black
     }
 
     private func assignedColor(for solid: Int) -> NSColor? {
@@ -1407,7 +1446,7 @@ final class CADSceneView: NSView {
         cameraProjection = nil
         rig = pose.rig
         needsInitialFit = false
-        setHoveredFeature(nil)
+        clearHover()
         SCNTransaction.begin()
         SCNTransaction.animationDuration = 0
         SCNTransaction.disableActions = true
@@ -1426,7 +1465,7 @@ final class CADSceneView: NSView {
         creaseProjection = nil
         cameraProjection = nil
         cancelAssemblyGrab()
-        setHoveredFeature(nil)
+        clearHover()
         let right = SIMD3<Float>(rig.right)
         let up = SIMD3<Float>(rig.up)
         let backward = SIMD3<Float>(rig.backward)
@@ -1459,7 +1498,7 @@ final class CADSceneView: NSView {
             creaseProjection = nil
             cameraProjection = nil
             projectionSize = bounds.size
-            setHoveredFeature(nil)
+            clearHover()
             updateStrokeViewportHeight()
         }
         if needsInitialFit, bounds.width >= 10, bounds.height >= 10 {
@@ -1585,7 +1624,7 @@ final class CADSceneView: NSView {
     }
     override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
-        if resigned { cancelAssemblyGrab(); setHoveredFeature(nil) }
+        if resigned { cancelAssemblyGrab(); clearHover() }
         return resigned
     }
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -1602,7 +1641,7 @@ final class CADSceneView: NSView {
         NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
         NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.screensDidWakeNotification, object: nil)
         windowVisibilityObservation = nil
-        setHoveredFeature(nil)
+        clearHover()
         resetNavigationGesture()
         cancelCameraTransition()
         if newWindow == nil {
@@ -1665,7 +1704,7 @@ final class CADSceneView: NSView {
         clearPointerFeedback()
         cancelAssemblyGrab()
         cancelCameraTransition()
-        setHoveredFeature(nil)
+        clearHover()
         resetNavigationGesture()
     }
     @objc private func windowBecameKey() {
@@ -1749,18 +1788,22 @@ final class CADSceneView: NSView {
             NSCursor.arrow.set()
         }
         commandCursorSet = false
-        setHoveredFeature(nil)
+        clearHover()
     }
 
     private func refreshPointerFeedback() {
         updatePointerCursor()
-        guard let point = pointerPoint, !pointerModifiers.contains(.option), !(assemblyGrabbingEnabled && commandPressed),
+        guard let point = pointerPoint, !(assemblyGrabbingEnabled && commandPressed),
               !commandGrabGesture, !isAnimatingCamera, rightGesture == nil,
               NSEvent.pressedMouseButtons == 0 else {
-            setHoveredFeature(nil)
+            clearHover()
             return
         }
-        setHoveredFeature(pickFeature(at: point, precisePoint: pointerModifiers.contains(.shift)))
+        if pointerModifiers.contains(.option) {
+            setHover(solid: part(at: point))
+        } else {
+            setHover(feature: pickFeature(at: point, precisePoint: pointerModifiers.contains(.shift)))
+        }
     }
 
     private func updateHover(with event: NSEvent) {
@@ -1768,10 +1811,24 @@ final class CADSceneView: NSView {
         refreshPointerFeedback()
     }
 
-    private func setHoveredFeature(_ feature: CADViewportPick?) {
-        guard hoveredFeature != feature else { return }
+    private func clearHover() { setHover() }
+
+    /// Hover previews either what a click would add or remove, or, with
+    /// Option, the whole part an Option-click would toggle.
+    private func setHover(feature: CADViewportPick? = nil, solid: Int? = nil) {
+        guard hoveredFeature != feature || hoveredSolid != solid else { return }
+        let solidChanged = hoveredSolid != solid
         hoveredFeature = feature
-        if updateFeatureHighlights() { requestRedraw() }
+        hoveredSolid = solid
+        // A part's hover tint changes its existing material, like selection.
+        let styleChanged = solidChanged && applyStyle()
+        if updateFeatureHighlights() || solidChanged || styleChanged { requestRedraw() }
+    }
+
+    /// The visible part an Option-click at `point` toggles.
+    private func part(at point: NSPoint) -> Int? {
+        guard bounds.contains(point), let hit = visibleHit(at: point) else { return nil }
+        return solidIndex(of: hit.node)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -1783,7 +1840,7 @@ final class CADSceneView: NSView {
         if assemblyGrabbingEnabled, event.modifierFlags.contains(.command) {
             commandGrabGesture = true
             resetNavigationGesture()
-            setHoveredFeature(nil)
+            clearHover()
             updatePointerCursor()
             guard bounds.contains(point), let hit = visibleHit(at: point),
                   let solid = solidIndex(of: hit.node), let projection = assemblyGrabProjection() else { return }
@@ -1794,20 +1851,18 @@ final class CADSceneView: NSView {
             return
         }
         if event.modifierFlags.contains(.option) {
-            setHoveredFeature(nil)
-            let hit = bounds.contains(point) ? visibleHit(at: point) : nil
+            let solid = part(at: point)
+            setHover(solid: solid)
             if event.clickCount >= 2 {
-                if hit == nil { deselectAll() }
+                if solid == nil { deselectAll() }
                 return
             }
-            if let hit, let solid = solidIndex(of: hit.node) {
-                select(selectedSolids.symmetricDifference([solid]))
-            }
+            if let solid { select(selectedSolids.symmetricDifference([solid])) }
             return
         }
         let pick = pickFeature(at: point, precisePoint: event.modifierFlags.contains(.shift))
         if event.clickCount >= 2 {
-            setHoveredFeature(nil)
+            clearHover()
             if pick == nil { deselectAll() }
             return
         }
@@ -1831,7 +1886,7 @@ final class CADSceneView: NSView {
             if !selectedPoints.contains(point) { selectPoints(selectedPoints + [point]) }
         case nil: break
         }
-        setHoveredFeature(nil)
+        clearHover()
     }
     override func mouseUp(with event: NSEvent) {
         trackPointer(with: event)
@@ -1847,14 +1902,14 @@ final class CADSceneView: NSView {
     override func mouseDragged(with event: NSEvent) {
         trackPointer(with: event)
         updatePointerCursor()
-        setHoveredFeature(nil)
+        clearHover()
         if commandGrabGesture { deliverAssemblyGrab(at: convert(event.locationInWindow, from: nil)) }
     }
     override func rightMouseDown(with event: NSEvent) {
         guard !commandGrabGesture else { return }
         cancelCameraTransition()
         window?.makeFirstResponder(self)
-        setHoveredFeature(nil)
+        clearHover()
         let point = convert(event.locationInWindow, from: nil)
         rightGesture = RightMouseGesture(start: point, previous: point)
     }
@@ -1895,7 +1950,7 @@ final class CADSceneView: NSView {
         guard !commandGrabGesture else { return }
         cancelCameraTransition()
         window?.makeFirstResponder(self)
-        setHoveredFeature(nil)
+        clearHover()
         otherDragPoint = convert(event.locationInWindow, from: nil)
         beginNavigation(.pan)
         NSCursor.closedHand.set()
@@ -2002,7 +2057,7 @@ final class CADSceneView: NSView {
     }
 
     private func deselectAll() {
-        setHoveredFeature(nil)
+        clearHover()
         select([])
         selectPoints([])
         selectEdges([])
