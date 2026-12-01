@@ -85,6 +85,72 @@ final class WorkspaceHeaderTests: XCTestCase {
         try await waitFor("Return should apply the inline rename.") { state.projectDisplayName == "Renamed enclosure" }
     }
 
+    func testFullScreenLeavesTitleBarToAppKitAndRestoresHeader() async throws {
+        guard !NSScreen.screens.isEmpty else { throw XCTSkip("The workspace header requires a window server.") }
+        let app = NSApplication.shared
+        let previousPolicy = app.activationPolicy()
+        _ = app.setActivationPolicy(.regular)
+        app.finishLaunching()
+        // Only the header chrome, whose title bar layout full screen exercises.
+        let host = NSHostingView(rootView: VStack(spacing: 0) {
+            Color.clear.frame(height: WindowHeaderChrome.height).background(WindowHeaderChrome())
+            Spacer(minLength: 0)
+        })
+        host.sizingOptions = []
+        let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 1280, height: 800),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+            window.close()
+            _ = app.setActivationPolicy(previousPolicy)
+        }
+        try await assertWindowButtonsCentered(in: window)
+        // AppKit tiles the title bar for full screen while it is still in the
+        // window, before moving it to the menu bar reveal window.
+        await toggleFullScreen(window)
+        XCTAssertTrue(window.styleMask.contains(.fullScreen))
+        await toggleFullScreen(window)
+        XCTAssertFalse(window.styleMask.contains(.fullScreen))
+        try await assertWindowButtonsCentered(in: window)
+    }
+
+    /// Enters or leaves full screen and waits for the transition to finish.
+    private func toggleFullScreen(_ window: NSWindow) async {
+        let finished = expectation(forNotification: window.styleMask.contains(.fullScreen)
+            ? NSWindow.didExitFullScreenNotification : NSWindow.didEnterFullScreenNotification, object: window)
+        window.toggleFullScreen(nil)
+        await fulfillment(of: [finished], timeout: 10)
+    }
+
+    private func assertWindowButtonsCentered(in window: NSWindow) async throws {
+        let buttonTypes: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        // SwiftUI creates the header's AppKit view on its first update.
+        try await waitFor("Window controls should align with the header.") {
+            window.contentView?.layoutSubtreeIfNeeded()
+            let buttons = buttonTypes.compactMap { window.standardWindowButton($0) }
+            return buttons.count == 3 && buttons.allSatisfy {
+                abs(window.frame.height - $0.convert($0.bounds, to: nil).midY - WindowHeaderChrome.height / 2) < 0.5
+            }
+        }
+        for kind in buttonTypes {
+            let button = try XCTUnwrap(window.standardWindowButton(kind))
+            let frame = button.convert(button.bounds, to: nil)
+            XCTAssertLessThanOrEqual(frame.maxX, WindowHeaderChrome.windowButtonsWidth)
+            let frameView = try XCTUnwrap(window.contentView?.superview)
+            let bounds = frameView.convert(button.bounds, from: button)
+            let hit = try XCTUnwrap(frameView.hitTest(NSPoint(x: bounds.midX, y: bounds.midY)))
+            XCTAssertTrue(hit === button || hit.isDescendant(of: button), "Window buttons remain clickable.")
+        }
+    }
+
     private func descendants(_ view: NSView) -> [NSView] { view.subviews + view.subviews.flatMap(descendants) }
 
     private func waitFor(_ message: String, _ predicate: () -> Bool) async throws {
