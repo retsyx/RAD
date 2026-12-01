@@ -58,6 +58,10 @@ final class CADAgentTools {
     /// allowed decision enables it for the rest of that task. External clients
     /// own their own network and leave this unset.
     var onPermissionAllowed: (@MainActor (_ operation: String) -> Void)?
+    /// Reports whether this task is waiting for a permission decision. A
+    /// built-in design task lets the Mac sleep meanwhile; external clients
+    /// leave this unset.
+    var onPermissionPending: (@MainActor (_ pending: Bool) -> Void)?
     private var cancelled = false
 
     init(directory: URL, python: String, threads: Int, current: ModelSpec?, currentPreview: PreviewMesh?,
@@ -347,7 +351,12 @@ final class CADAgentTools {
             let consequence = grantsNetwork ? "Allowing also enables network access for the rest of this design task." : nil
             let request = Task { try await controller.request(operation: operation, reason: reason, consequence: consequence, window: owner) }
             permissionRequest = (id, request)
-            defer { if permissionRequest?.id == id { permissionRequest = nil } }
+            let pendingChanged = onPermissionPending
+            pendingChanged?(true)
+            defer {
+                if permissionRequest?.id == id { permissionRequest = nil }
+                pendingChanged?(false)
+            }
             let decision = try await withTaskCancellationHandler {
                 try await request.value
             } onCancel: {

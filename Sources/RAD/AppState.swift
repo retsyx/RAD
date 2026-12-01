@@ -245,7 +245,20 @@ final class AppState {
     private let engine = EngineService()
     private var operation: Task<Void, Never>?
     private var operationID = UUID()
-    private var generationFeedback: CodexConversationFeedback?
+    /// Present exactly while a design request is in progress.
+    private var generationFeedback: CodexConversationFeedback? {
+        didSet {
+            guard generationFeedback !== oldValue else { return }
+            awaitingAgentPermission = false
+            updateSystemSleepPrevention()
+        }
+    }
+    /// A design request in progress keeps the Mac out of idle sleep, except
+    /// while its agent waits for the user to answer a permission prompt.
+    /// External agent tasks never keep the Mac awake.
+    private let systemSleepPrevention = SystemSleepPrevention(reason: "Design request in progress")
+    @ObservationIgnored private var awaitingAgentPermission = false
+    var preventsSystemSleep: Bool { systemSleepPrevention.isActive }
     private var autosaveDebounceTask: Task<Void, Never>?
     private var steeringTask: Task<Void, Never>?
     private var queueSourceTasks: [UUID: Task<Void, Never>] = [:]
@@ -1242,7 +1255,8 @@ final class AppState {
                         guard let self, self.operationID == token else { return }
                         self.setSteeringAvailable(available)
                     }
-                }, selection: request.selection, selectionModel: selectionModel, selectionModelsByRevision: selectionModels, versions: versions)
+                }, selection: request.selection, selectionModel: selectionModel, selectionModelsByRevision: selectionModels, versions: versions,
+                   onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) })
                 // Take the single-use validated geometry before any early exit,
                 // so the service never retains it past this request.
                 var validatedPreview: PreviewMesh?, validatedPrintPreview: PreviewMesh?
@@ -1316,7 +1330,8 @@ final class AppState {
                             guard let self, self.operationID == token else { return }
                             self.setSteeringAvailable(available)
                         }
-                    }, selection: request.selection, selectionModel: selectionModel, selectionModelsByRevision: selectionModels, versions: versions)
+                    }, selection: request.selection, selectionModel: selectionModel, selectionModelsByRevision: selectionModels, versions: versions,
+                       onPermissionPending: { [weak self] pending in self?.setAwaitingAgentPermission(pending, token: token) })
                     if case .ready(let candidate) = repairResult {
                         (validatedPreview, validatedPrintPreview) = codex.validatedPreviews(for: candidate)
                     }
@@ -1449,6 +1464,16 @@ final class AppState {
         if update.messagesChanged { messages = conversation }
         if let latestActivity = update.activity, activity != latestActivity { activity = latestActivity }
         for event in update.events { recordTaskEvent(event) }
+    }
+
+    private func updateSystemSleepPrevention() {
+        systemSleepPrevention.isActive = generationFeedback != nil && !awaitingAgentPermission
+    }
+
+    private func setAwaitingAgentPermission(_ pending: Bool, token: UUID) {
+        guard operationID == token, generationFeedback != nil else { return }
+        awaitingAgentPermission = pending
+        updateSystemSleepPrevention()
     }
 
     private func finishGenerationFeedback() {

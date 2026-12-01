@@ -90,7 +90,8 @@ final class CodexService {
         onSteeringAvailability: @escaping @Sendable (Bool) -> Void = { _ in },
         selection: ProjectSelectionContext? = nil, selectionModel: ModelSpec? = nil,
         selectionModelsByRevision: [UUID: ModelSpec] = [:], versions: ProjectVersionContext = .empty,
-        permissionController: AgentPermissionController? = nil
+        permissionController: AgentPermissionController? = nil,
+        onPermissionPending: @escaping @MainActor (Bool) -> Void = { _ in }
     ) async throws -> CodexProjectResult {
         guard activeJob == nil else { throw CodexError.failed("A design request is already running.") }
         validatedModel = nil; validatedMesh = nil; partColorChanges = []
@@ -167,6 +168,7 @@ final class CodexService {
         }
         // Network access in the task sandbox follows allowed permission decisions.
         bridge.tools.onPermissionAllowed = { [weak job] operation in job?.grantNetworkAccess(for: operation) }
+        bridge.tools.onPermissionPending = onPermissionPending
         activeJob = job
         activeWorkspace = directory
         activeVendor = vendor

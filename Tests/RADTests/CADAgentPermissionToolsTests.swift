@@ -114,6 +114,32 @@ final class CADAgentPermissionToolsTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingPermissionIsReportedUntilAnsweredOrCanceled() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let tools = try fixture.tools()
+        var reports: [Bool] = []
+        tools.onPermissionPending = { reports.append($0) }
+        let arguments = ["operation": "Install an optional helper", "reason": "Analyze a reference"]
+        let answered = Task { try await tools.handle(name: "rad_request_permission", arguments: arguments) }
+        try await waitUntil { fixture.presenter.prompts.count == 1 }
+        XCTAssertEqual(reports, [true])
+        fixture.presenter.respond(0, .decision(allowed: false, remember: false))
+        _ = try await answered.value
+        XCTAssertEqual(reports, [true, false])
+
+        let canceled = Task { try await tools.handle(name: "rad_request_permission", arguments: arguments) }
+        try await waitUntil { fixture.presenter.prompts.count == 2 }
+        XCTAssertEqual(reports, [true, false, true])
+        canceled.cancel()
+        do {
+            _ = try await canceled.value
+            XCTFail("A canceled permission request must not return a decision.")
+        } catch is CancellationError {} catch { XCTFail("Unexpected error: \(error)") }
+        XCTAssertEqual(reports, [true, false, true, false])
+    }
+
+    @MainActor
     func testAllowedDecisionsGrantNetworkAccessOnlyToBuiltInTasks() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
