@@ -135,6 +135,67 @@ def _run(command, operation):
     return result
 
 
+def _debug_map_objects(executable):
+    """Existing object files whose debug information dsymutil links."""
+    result = _run(["/usr/bin/xcrun", "dsymutil", "--dump-debug-map", "--arch", "arm64", executable],
+                  f"Debug map inspection for {Path(executable).name}")
+    objects = set()
+    for line in result.stdout.splitlines():
+        match = re.fullmatch(r"\s*- filename:\s*'(.*)'\s*", line)
+        if match:
+            path = Path(match.group(1).replace("''", "'"))
+            if path.suffix == ".o" and path.is_file():
+                objects.add(path)
+    return objects
+
+
+def stale_objects(executables):
+    """Objects whose debug information refers to missing precompiled modules.
+
+    A build can remove module files from its cache while objects compiled from
+    unchanged sources still refer to them. Those objects still link, but
+    dsymutil can no longer include the modules' debug information.
+    """
+    objects = sorted(set().union(*(_debug_map_objects(executable) for executable in executables)))
+    if not objects:
+        return []
+    dump = _run(["/usr/bin/xcrun", "dwarfdump", "--debug-info", "--recurse-depth=0", *objects],
+                "Debug information inspection").stdout
+    stale, current, unit = set(), None, {}
+
+    def finish_unit():
+        module = unit.pop("dwo_name", None)
+        # A relative module path is relative to its compile unit's directory.
+        if module and not (Path(unit.get("comp_dir", "")) / module).exists():
+            stale.add(current)
+        unit.clear()
+
+    for line in dump.splitlines():
+        header = re.fullmatch(r"(.*):\s+file format .*", line)
+        if header:
+            finish_unit()
+            current = Path(header.group(1))
+            if current not in objects:
+                raise BinaryPrivacyError("Unexpected debug information inspection output.")
+        elif "DW_TAG_compile_unit" in line:
+            finish_unit()
+        elif attribute := re.fullmatch(r'\s+DW_AT_(comp_dir|GNU_dwo_name|dwo_name)\s+\("(.*)"\)\s*', line):
+            unit["comp_dir" if attribute.group(1) == "comp_dir" else "dwo_name"] = attribute.group(2)
+    finish_unit()
+    return sorted(stale)
+
+
+def remove_stale_objects(executables, build_directory):
+    """Delete stale objects from the build directory so they are compiled again."""
+    build_directory = Path(build_directory).resolve()
+    stale = stale_objects(executables)
+    if any(not path.resolve().is_relative_to(build_directory) for path in stale):
+        raise BinaryPrivacyError("A stale debug object is outside the build directory.")
+    for path in stale:
+        path.unlink()
+    return stale
+
+
 def verify_app_symbols(app, symbols):
     """Require usable, UUID-matched private symbols for every shipped native image."""
     app, symbols = Path(app).resolve(), Path(symbols).resolve()
@@ -180,10 +241,28 @@ def prepare_app_binaries(app, symbols, build_roots=()):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--app", required=True, type=Path)
-    parser.add_argument("--symbols", required=True, type=Path)
+    parser.add_argument("--app", type=Path)
+    parser.add_argument("--symbols", type=Path)
     parser.add_argument("--build-root", action="append", default=[], type=Path)
+    parser.add_argument("--remove-stale-objects", nargs="+", type=Path, metavar="EXECUTABLE",
+                        help="delete stale objects of built executables and print how many were deleted")
+    parser.add_argument("--build-directory", type=Path)
     args = parser.parse_args()
+    if args.remove_stale_objects:
+        if not args.build_directory:
+            parser.error("--remove-stale-objects requires --build-directory")
+        try:
+            stale = remove_stale_objects(args.remove_stale_objects, args.build_directory)
+        except (BinaryPrivacyError, OSError) as error:
+            print(f"Stale object check failed: {error}", file=sys.stderr)
+            return 1
+        if stale:
+            print(f"Compiling {len(stale)} objects again; precompiled modules their debug information "
+                  "refers to are no longer in the build cache.", file=sys.stderr)
+        print(len(stale))
+        return 0
+    if not (args.app and args.symbols):
+        parser.error("--app and --symbols are required")
     try:
         prepare_app_binaries(args.app, args.symbols, args.build_root)
     except (BinaryPrivacyError, OSError) as error:

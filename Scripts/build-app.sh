@@ -22,6 +22,17 @@ swift build --disable-sandbox --arch arm64 -c "$CONFIG"
 swift build --disable-sandbox --arch arm64 -c "$CONFIG" --product RADSDF
 BIN="$(swift build --disable-sandbox --arch arm64 -c "$CONFIG" --show-bin-path)"
 [[ -f "$BIN/libRADSDF.dylib" ]] || { echo "The native SDF kernel library is missing." >&2; exit 1; }
+BUILD_PYTHON="${RAD_BUILD_PYTHON:-$RUNTIME_PAYLOAD/expanded/python/bin/python3}"
+if [[ "$CONFIG" == release ]]; then
+    # Retained debug symbols need every precompiled module that objects refer
+    # to. Compile objects again whose modules left the build cache.
+    STALE_OBJECTS="$("$BUILD_PYTHON" "$ROOT/Scripts/prepare_app_binaries.py" --build-directory "$ROOT/.build" \
+        --remove-stale-objects "$BIN/RAD" "$BIN/RADThumbnailExtension" "$BIN/libRADSDF.dylib")"
+    if [[ "$STALE_OBJECTS" != 0 ]]; then
+        swift build --disable-sandbox --arch arm64 -c "$CONFIG"
+        swift build --disable-sandbox --arch arm64 -c "$CONFIG" --product RADSDF
+    fi
+fi
 mkdir -p "$ASSEMBLED/Contents/MacOS" "$ASSEMBLED/Contents/Resources" "$ASSEMBLED/Contents/Frameworks"
 cp "$BIN/RAD" "$ASSEMBLED/Contents/MacOS/RAD"
 # Python workers load the kernel through RAD_SDF_LIBRARY. Native code stays out
@@ -38,7 +49,6 @@ if [[ "$CONFIG" == release ]]; then
         mkdir -p "$ROOT/.build/app-symbols"
         SYMBOLS="$(mktemp -d "$ROOT/.build/app-symbols/release.XXXXXX")"
     fi
-    BUILD_PYTHON="${RAD_BUILD_PYTHON:-$RUNTIME_PAYLOAD/expanded/python/bin/python3}"
     "$BUILD_PYTHON" "$ROOT/Scripts/prepare_app_binaries.py" \
         --app "$ASSEMBLED" --symbols "$SYMBOLS" --build-root "$ROOT"
 fi

@@ -16,6 +16,8 @@ from prepare_app_binaries import (
     BinaryPrivacyError,
     prepare_app_binaries,
     read_binary_metadata,
+    remove_stale_objects,
+    stale_objects,
     verify_app_binaries,
     verify_app_symbols,
 )
@@ -148,6 +150,31 @@ class AppBinaryPrivacyTests(unittest.TestCase):
             with self.assertRaises(BinaryPrivacyError):
                 prepare_app_binaries(app, root / "symbols", build_roots=(root,))
             self.assertEqual(read_binary_metadata(executable)["debugRecordCount"], before)
+
+    def test_objects_referring_to_removed_modules_are_deleted_for_compiling_again(self):
+        with tempfile.TemporaryDirectory(prefix="rad-binary-privacy-", dir="/private/tmp") as directory:
+            build = Path(directory) / "build"
+            build.mkdir()
+            source = build / "fixture.c"
+            source.write_text("#include <stdio.h>\nint main(void) { return puts(\"fixture\") < 0; }\n")
+            object_file, executable, cache = build / "fixture.o", build / "fixture", build / "module cache"
+            # Clang records the module cache relative to the compile directory.
+            subprocess.run(["/usr/bin/xcrun", "clang", "-arch", "arm64", "-g", "-fmodules", "-gmodules",
+                            f"-fmodules-cache-path={cache}", "-c", str(source), "-o", str(object_file)],
+                           check=True, capture_output=True, text=True, cwd=build)
+            subprocess.run(["/usr/bin/xcrun", "clang", "-arch", "arm64", "-g", str(object_file),
+                            "-o", str(executable)], check=True, capture_output=True, text=True)
+            self.assertTrue(any(cache.rglob("*.pcm")))
+            self.assertEqual(stale_objects([executable]), [])
+            self.assertEqual(remove_stale_objects([executable], build), [])
+
+            shutil.rmtree(cache)
+            self.assertEqual(stale_objects([executable]), [object_file])
+            with self.assertRaisesRegex(BinaryPrivacyError, "outside the build directory"):
+                remove_stale_objects([executable], Path(directory) / "elsewhere")
+            self.assertTrue(object_file.exists())
+            self.assertEqual(remove_stale_objects([executable], build), [object_file])
+            self.assertFalse(object_file.exists())
 
     def test_stripping_does_not_hide_embedded_personal_or_checkout_paths(self):
         with tempfile.TemporaryDirectory(prefix="rad-binary-privacy-", dir="/private/tmp") as directory:
