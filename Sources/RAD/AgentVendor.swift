@@ -102,7 +102,7 @@ enum AgentVendorChoicePrompt {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "Choose an agent for new designs"
-        alert.informativeText = "Codex and Claude are both installed. Each design can switch agents later from the model menu beside Send."
+        alert.informativeText = "Codex and Claude are both installed. Each design can switch agents later from the model menu."
         alert.addButton(withTitle: "Codex")
         alert.addButton(withTitle: "Claude")
         let response = alert.runModal()
