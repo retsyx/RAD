@@ -89,6 +89,10 @@ final class ProjectWindowCoordinator: ObservableObject {
     private var focusOrder: [UUID] = []
     private var activeID: UUID?
     private var initialRestoreClaimed = false
+    private let defaults: UserDefaults
+    /// Whether design windows were open when RAD last stopped running.
+    private let windowsWereOpen: Bool
+    private var recordedOpenWindows: Bool
     private var closeTasks: [UUID: ClosingSession] = [:]
     private var closingURLs: [URL: UUID] = [:]
     private var reopeningStates: [UUID: AppState] = [:]
@@ -136,7 +140,10 @@ final class ProjectWindowCoordinator: ObservableObject {
         openProject(at: url, createWindow: opening)
     }
 
-    init(closeSession: @escaping @MainActor (AppState) async -> Void = { await $0.prepareToQuit() },
+    static let openWindowsDefaultsKey = "projectWindowsOpen"
+
+    init(defaults: UserDefaults = .standard,
+         closeSession: @escaping @MainActor (AppState) async -> Void = { await $0.prepareToQuit() },
          saveUnsavedProject: @escaping @MainActor (AppState) async -> Bool = { await ProjectQuitSave.save($0) },
          readProject: @escaping @Sendable (URL) async throws -> RADProject = { url in
              try await Task.detached { try ProjectAutosaveStore.readProject(from: url) }.value
@@ -158,12 +165,28 @@ final class ProjectWindowCoordinator: ObservableObject {
         self.loadExistingProject = loadExistingProject
         self.flushProject = flushProject
         self.createProjectState = createProjectState
+        self.defaults = defaults
+        windowsWereOpen = defaults.bool(forKey: Self.openWindowsDefaultsKey)
+        recordedOpenWindows = windowsWereOpen
     }
 
-    func claimInitialRestore() -> Bool {
+    /// The first design window at launch decides whether the last design
+    /// returns. Only the default window SwiftUI creates when it restored none
+    /// does so, and only if designs were open when RAD last quit. Restored
+    /// windows keep what they showed, and later windows start new designs.
+    func claimInitialRestore(forDefaultWindow isDefaultWindow: Bool) -> Bool {
         guard !initialRestoreClaimed else { return false }
         initialRestoreClaimed = true
-        return true
+        return isDefaultWindow && windowsWereOpen
+    }
+
+    /// Quitting leaves its windows open, so this records whether RAD quit with
+    /// designs open, including after an abnormal exit.
+    private func recordOpenWindows() {
+        let open = !entries.isEmpty
+        guard open != recordedOpenWindows else { return }
+        recordedOpenWindows = open
+        defaults.set(open, forKey: Self.openWindowsDefaultsKey)
     }
 
     /// Claim a document before starting its initial read. Restored windows can
@@ -196,6 +219,7 @@ final class ProjectWindowCoordinator: ObservableObject {
         } else {
             updateActiveStates()
         }
+        recordOpenWindows()
         retireUnusedInitialWindows()
         return shouldStart
     }
@@ -463,7 +487,10 @@ final class ProjectWindowCoordinator: ObservableObject {
         if activeID == id {
             activeID = focusOrder.last(where: { entries[$0] != nil })
         }
-        if !isQuitting { updateActiveStates() }
+        if !isQuitting {
+            updateActiveStates()
+            recordOpenWindows()
+        }
         guard let entry, !hasWindow(for: entry.state) else { return }
         if !isQuitting { entry.state.setActiveProject(false) }
         guard !isQuitting else { return }

@@ -50,6 +50,7 @@ private struct ProjectWindowRoot: View {
     @SceneStorage("projectWindowID") private var storedWindowID = UUID().uuidString
     @SceneStorage("projectFilePath") private var storedFilePath = ""
     @SceneStorage("projectDocumentID") private var storedDocumentID = ""
+    @SceneStorage("projectWindowStarted") private var storedWindowStarted = false
     @State private var started = false
     @State private var fallbackWindowID = UUID()
 
@@ -69,12 +70,15 @@ private struct ProjectWindowRoot: View {
             .task {
                 guard !started else { return }
                 started = true
+                let restoredWindow = storedWindowStarted
+                storedWindowStarted = true
                 let initial = ProjectWindowRequest.initialSource(request: request, storedPath: storedFilePath,
                                                                  storedProjectID: storedDocumentID)
                 let source = initial.url
                 if coordinator.discardUnusedInitialWindow(session, id: windowID,
                     isImplicitWindow: request == nil && storedFilePath.isEmpty) { return }
-                let restoreRecent = source == nil && request == nil && coordinator.claimInitialRestore()
+                let restoreRecent = coordinator.claimInitialRestore(
+                    forDefaultWindow: source == nil && request == nil && !restoredWindow)
                 let shouldStart = coordinator.register(session, id: windowID,
                     sourceURL: source ?? (restoreRecent ? AppState.recentProjectURL : nil),
                     isImplicitWindow: request == nil && storedFilePath.isEmpty)
