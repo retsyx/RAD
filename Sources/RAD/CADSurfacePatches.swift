@@ -83,6 +83,27 @@ struct CADSurfacePatches: Sendable {
         }
     }
 
+    /// The patch of `solid` that a request captured: the same area, centroid
+    /// and representative point. Patch indices are local to one preview.
+    func patch(matching captured: ProjectSelectedPatch, solid: Int) -> CADSurfacePatch? {
+        let extent = captured.bounds.count == 6 ? (0..<3).map { abs(captured.bounds[$0 + 3] - captured.bounds[$0]) }.max()! : 0
+        let tolerance = 1e-6 * max(1, extent)
+        func near(_ a: [Double], _ b: [Double]) -> Bool {
+            a.count == b.count && zip(a, b).allSatisfy { abs($0 - $1) <= tolerance }
+        }
+        func same(_ patch: CADSurfacePatch) -> Bool {
+            abs(patch.area - captured.area) <= 1e-6 * max(1, captured.area)
+                && near(patch.centroid, captured.centroid) && near(patch.point, captured.point)
+        }
+        switch solids[solid] {
+        case .connected(let part):
+            return part.measures.indices.lazy.map { part.measures[$0].patch(solid: solid, index: $0) }.first(where: same)
+        case .separateFaces(_, let triangles):
+            return (0..<triangles.count / 3).lazy.compactMap { patch(solid: solid, faceIndex: $0) }.first(where: same)
+        case nil: return nil
+        }
+    }
+
     private static func side(_ a: UInt32, _ b: UInt32) -> UInt64 {
         UInt64(min(a, b)) << 32 | UInt64(max(a, b))
     }

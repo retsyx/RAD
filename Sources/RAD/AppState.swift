@@ -29,10 +29,24 @@ final class AppState {
         didSet {
             if selectedRevisionID != oldValue {
                 cancelAssemblyGrab()
+                if pendingRequestSelection?.revisionID != selectedRevisionID { cancelRequestSelection() }
                 agentStateGeneration &+= 1; scheduleProjectThumbnail()
             }
         }
     }
+    /// A request the conversation keeps in view after version navigation,
+    /// rather than following later activity to the bottom.
+    struct ConversationFocus: Equatable {
+        var id = UUID()
+        var messageID: UUID
+        /// Scroll to and briefly highlight the request.
+        var reveals: Bool
+    }
+    private(set) var conversationFocus: ConversationFocus?
+    /// A shown request's selection, applied once its version's geometry is displayed.
+    @ObservationIgnored private var pendingRequestSelection: ProjectSelectionContext?
+    /// Matches a shown request's edges and patches on the displayed geometry.
+    @ObservationIgnored private var requestSurfaceRestore: Task<Void, Never>?
     var mesh: PreviewMesh? {
         didSet {
             projectThumbnailMeshModel = mesh == nil ? nil : current
@@ -95,7 +109,10 @@ final class AppState {
     /// with its print-only features, in built coordinates.
     var printVersionView = false {
         didSet {
-            if printVersionView != oldValue { printViewChanged(layoutChanged: false); autosave() }
+            guard printVersionView != oldValue else { return }
+            // A shown request's selection belongs to the view it was captured in.
+            if let pending = pendingRequestSelection, (pending.printVersion == true) != printVersionView { cancelRequestSelection() }
+            printViewChanged(layoutChanged: false); autosave()
         }
     }
     /// The 3D printing layout view orients each displayed part and packs the
@@ -763,6 +780,7 @@ final class AppState {
         codexSettings = normalizedCodexSettings(CodexProjectSettings(vendor: AgentVendorPreference.defaultVendor))
         agentFollowsNewDesignPreference = true
         messages = []; revisions = []; selectedRevisionID = nil; recentPreviewRevisionIDs = []
+        conversationFocus = nil; cancelRequestSelection()
         projectActivity.restore()
         resetQueueWork()
         queuedRequests = []; queuePaused = false
@@ -794,7 +812,8 @@ final class AppState {
         do { try selection?.validate() }
         catch { self.error = error.localizedDescription; return }
         let request = ProjectQueuedRequest(content: enteredText, attachments: pendingAttachments.isEmpty ? nil : pendingAttachments,
-                                           codexSettings: settings, selection: selection)
+                                           codexSettings: settings, selection: selection,
+                                           originRevisionID: selection?.revisionID ?? selectedRevisionID)
         // A submitted request starts persistence, even if it is later canceled
         // or fails. Drafts and settings alone must not create an empty file.
         projectSavingEnabled = true
@@ -991,7 +1010,7 @@ final class AppState {
                 // Keep the item in the queue until this acknowledgement. A
                 // final result may arrive while the steering RPC is in flight.
                 let message = ChatMessage(role: "user", content: content, date: request.date, attachments: request.attachments,
-                                          selection: request.selection)
+                                          selection: request.selection, originRevisionID: request.originRevisionID)
                 if let audit = self.projectActivity.task(id: auditID), let userMessageID = audit.userMessageID,
                    let revision = self.revisions.last(where: { $0.userMessageID == userMessageID }),
                    let responseID = revision.responseMessageID,
@@ -1193,7 +1212,7 @@ final class AppState {
         let history = messages
         let attached = request.attachments ?? []
         let userMessage = ChatMessage(role: "user", content: text, attachments: attached.isEmpty ? nil : attached,
-                                      selection: request.selection)
+                                      selection: request.selection, originRevisionID: request.originRevisionID)
         messages.append(userMessage)
         error = nil; notice = nil; isWorking = true; activity = "Designing…"
         let token = UUID(); operationID = token
@@ -1580,12 +1599,14 @@ final class AppState {
     }
 
     func selectParts(_ solids: Set<Int>, extending: Bool = false) {
+        cancelRequestSelection()
         let valid = solids.intersection(Set(0..<currentSolidCount))
         selectedSolids = extending ? selectedSolids.symmetricDifference(valid) : valid
         selectedPartNodeIDs = PartSelection.nodeIDs(for: selectedSolids, keeping: [], in: partTree)
     }
 
     func selectPartNodes(_ ids: Set<String>, extending: Bool = false) {
+        cancelRequestSelection()
         let nodes = partTree.flatMap(\.flattened)
         let valid = ids.intersection(Set(nodes.map(\.id)))
         let clickedSolids = Set(nodes.filter { valid.contains($0.id) }.flatMap { $0.allSolidIndices })
@@ -1602,6 +1623,7 @@ final class AppState {
     }
 
     func togglePartNode(_ id: String, extendingRange: Bool = false) {
+        cancelRequestSelection()
         guard extendingRange else { selectPartNodes([id], extending: true); return }
         let tree = partTree
         let range = PartSelection.range(toggling: id, in: tree,
@@ -1626,6 +1648,7 @@ final class AppState {
     func selectPatches(_ patches: [CADSurfacePatch]) { select(patches, at: \.patches) }
 
     private func select<Item: SurfacePick>(_ items: [Item], at keyPath: WritableKeyPath<SurfaceSelection, [Item]>) {
+        cancelRequestSelection()
         guard let preview = displayedMesh else { return }
         let hidden = hiddenSolids.union(displayedOmittedSolids)
         var seen = Set<Item>()
@@ -1641,6 +1664,7 @@ final class AppState {
     }
 
     func clearSelections() {
+        cancelRequestSelection()
         selectedSolids = []
         selectedPartNodeIDs = []
         surfaceSelectionOrigin = nil
@@ -1970,6 +1994,7 @@ final class AppState {
         printViewGeometry = geometry
         isPreparingPrintView = false
         showSurfaceSelection()
+        applyPendingRequestSelection()
         if fitsPrintViewWhenShown {
             fitsPrintViewWhenShown = false
             viewportCommand = ViewportCommand(.fit)
@@ -2295,6 +2320,84 @@ final class AppState {
         autosave()
     }
 
+    /// The version menu also brings the request that produced the version
+    /// into view in the conversation.
+    func selectRevisionRevealingRequest(_ id: UUID) {
+        guard !isWorking, let revision = revisions.first(where: { $0.id == id }) else { return }
+        selectRevision(id)
+        if let messageID = revision.userMessageID, messages.contains(where: { $0.id == messageID }) {
+            conversationFocus = ConversationFocus(messageID: messageID, reveals: true)
+        }
+    }
+
+    func canShowRequestRevision(_ message: ChatMessage) -> Bool {
+        guard message.role == "user", let id = message.requestRevisionID else { return false }
+        return revisions.contains { $0.id == id }
+    }
+
+    /// Show the version a request was made on, through the same history
+    /// selection as the version menu, with the request's captured selection.
+    /// A selection captured in the 3D printing version view shows that view;
+    /// one captured on the design leaves it.
+    func showRequestRevision(messageID: UUID) {
+        guard !isWorking, let message = messages.first(where: { $0.id == messageID }), canShowRequestRevision(message),
+              let revisionID = message.requestRevisionID else { return }
+        conversationFocus = ConversationFocus(messageID: messageID, reveals: false)
+        selectRevision(revisionID)
+        clearSelections()
+        guard let selection = message.selection, selection.revisionID == revisionID else { return }
+        printVersionView = selection.printVersion == true
+        pendingRequestSelection = selection
+        applyPendingRequestSelection()
+    }
+
+    private func cancelRequestSelection() {
+        pendingRequestSelection = nil
+        requestSurfaceRestore?.cancel(); requestSurfaceRestore = nil
+    }
+
+    /// Captured solid indices belong to the version's design or printing
+    /// version geometry. Stable part IDs locate solids a replay enumerated in
+    /// another order. Points are restored as captured; crease edges and
+    /// surface patches are matched on the displayed geometry once its
+    /// viewport preparation finishes, and those no longer present are not shown.
+    private func applyPendingRequestSelection() {
+        guard let selection = pendingRequestSelection else { return }
+        guard selectedRevisionID == selection.revisionID, (selection.printVersion == true) == printVersionView else {
+            cancelRequestSelection(); return
+        }
+        guard builtRevisionID == selection.revisionID, mesh != nil, let shown = displayedMesh else { return }
+        pendingRequestSelection = nil
+
+        var owners: [String: [Int]] = [:]
+        for node in partTree.flatMap(\.flattened) where !node.solidIndices.isEmpty { owners[node.id] = node.solidIndices }
+        func solid(_ index: Int, partID: String) -> Int? {
+            guard let owned = owners[partID] else { return index }
+            if owned.contains(index) { return index }
+            return owned.count == 1 ? owned[0] : nil
+        }
+        selectParts(Set(selection.parts.compactMap { solid($0.solidIndex, partID: $0.partID) }))
+        selectPoints(selection.points.compactMap { point in
+            solid(point.solidIndex, partID: point.partID).map { CADSurfacePoint(solidIndex: $0, point: point.point, normal: point.normal) }
+        })
+        let edges = (selection.edges ?? []).compactMap { edge in solid(edge.solidIndex, partID: edge.partID).map { (edge, $0) } }
+        let patches = (selection.patches ?? []).compactMap { patch in solid(patch.solidIndex, partID: patch.partID).map { (patch, $0) } }
+        guard !edges.isEmpty || !patches.isEmpty else { return }
+        let build = Self.printKey(shown)
+        requestSurfaceRestore = Task { [weak self] in
+            // The viewport prepares the same shared buffers for display.
+            guard let prepared = try? await CADViewportPreparedMesh.prepareSharedInBackground(shown) else { return }
+            let matched = await Task.detached(priority: .userInitiated) {
+                (edges: edges.compactMap { prepared.creaseEdge(matching: $0.0, solid: $0.1) },
+                 patches: patches.compactMap { prepared.surfacePatches.patch(matching: $0.0, solid: $0.1) })
+            }.value
+            guard let self, !Task.isCancelled, self.displayedMesh.map(Self.printKey) == build else { return }
+            self.requestSurfaceRestore = nil
+            if !matched.edges.isEmpty { self.selectEdges(matched.edges) }
+            if !matched.patches.isEmpty { self.selectPatches(matched.patches) }
+        }
+    }
+
     func rebuild() { if let current { cancel(); buildExisting(current) } }
 
     private func buildExisting(_ spec: ModelSpec) {
@@ -2328,6 +2431,7 @@ final class AppState {
                 }
                 mesh = preview; builtRevisionID = revisionID; selectedSolids = []; selectedPartNodeIDs = []
                 viewportCommand = ViewportCommand(.fit)
+                applyPendingRequestSelection()
                 isWorking = false; activity = "Ready"; operation = nil
                 autosave()
             } catch is CancellationError {
@@ -2651,6 +2755,7 @@ final class AppState {
         codexSettings = normalizedCodexSettings(project.codexSettings ?? CodexProjectSettings())
         agentFollowsNewDesignPreference = false
         messages = project.messages; revisions = project.revisions; recentPreviewRevisionIDs = []
+        conversationFocus = nil; cancelRequestSelection()
         selectedRevisionID = project.selectedRevisionID ?? revisions.last?.id
         mesh = nil; builtRevisionID = nil
         // Set after the previous design's geometry is gone, so it never
@@ -2829,6 +2934,7 @@ final class AppState {
                 if revisions[index].validatedHash != receipt { autosave() }
                 viewportCommand = ViewportCommand(.fit)
                 activity = "Ready"; isWorking = false; operation = nil
+                applyPendingRequestSelection()
             } catch is CancellationError {
                 if operationID == token { isWorking = false; activity = "Ready"; operation = nil }
             } catch {

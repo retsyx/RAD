@@ -83,6 +83,22 @@ extension CADCreaseEdge {
     }
 }
 
+extension CADViewportPreparedMesh {
+    /// The crease of `solid` that a request captured: the same closure and
+    /// length, with its landmarks in place. Crease indices are local to one preview.
+    func creaseEdge(matching captured: ProjectSelectedEdge, solid: Int) -> CADCreaseEdge? {
+        let tolerance = 1e-6 * max(1, captured.length)
+        return creaseEdges.first { edge in
+            guard edge.solidIndex == solid, edge.isValid, (edge.points.first == edge.points.last) == captured.closed,
+                  abs(edge.length - captured.length) <= tolerance else { return false }
+            let landmarks = edge.selectionLandmarks
+            return landmarks.count == captured.landmarks.count && zip(landmarks, captured.landmarks).allSatisfy { a, b in
+                a.count == b.count && zip(a, b).allSatisfy { abs($0 - $1) <= tolerance }
+            }
+        }
+    }
+}
+
 struct ProjectSelectionContext: Codable, Sendable, Equatable {
     var revisionID: UUID
     var capturedAt = Date()
