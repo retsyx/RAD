@@ -59,7 +59,8 @@ enum AgentVendor: String, Codable, CaseIterable, Sendable, Identifiable {
 }
 
 /// The agent for new designs. When both agents are installed, the user makes
-/// one explicit choice; each design then keeps its own agent selection.
+/// one explicit choice, which Settings can change later; each design then
+/// keeps its own agent selection.
 enum AgentVendorPreference {
     static let preferenceKey = "agentVendor"
     static let changed = Notification.Name("RADAgentVendorPreferenceChanged")

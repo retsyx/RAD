@@ -22,6 +22,34 @@ final class AgentVendorSelectionTests: XCTestCase {
         XCTAssertEqual(AgentVendorPreference.defaultVendor(stored: .claude, available: [.codex]), .claude)
     }
 
+    @MainActor
+    func testUnsentNewDesignsFollowTheAgentForNewDesignsUntilOneIsChosenForThem() {
+        let key = AgentVendorPreference.preferenceKey
+        let old = UserDefaults.standard.object(forKey: key)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("RAD-agent-\(UUID().uuidString)")
+        defer {
+            if let old { UserDefaults.standard.set(old, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+            try? FileManager.default.removeItem(at: directory)
+        }
+        AgentVendorPreference.choose(.codex)
+        let following = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("following")))
+        following.newProject()
+        let chosen = AppState(autosaveStore: ProjectAutosaveStore(rootDirectory: directory.appendingPathComponent("chosen")))
+        chosen.newProject()
+        chosen.selectAgentVendor(.claude)
+
+        AgentVendorPreference.choose(.claude)
+        XCTAssertEqual(following.agentVendor, .claude)
+        AgentVendorPreference.choose(.codex)
+        XCTAssertEqual(following.agentVendor, .codex)
+        XCTAssertEqual(chosen.agentVendor, .claude)
+
+        // A new design restarts from the current choice.
+        chosen.newProject()
+        AgentVendorPreference.choose(.claude)
+        XCTAssertEqual(chosen.agentVendor, .claude)
+    }
+
     func testAnExplicitExecutableKeepsItsAgentAvailableEvenWhenItsFileIsMissing() {
         let key = ClaudeExecutable.preferenceKey
         let old = UserDefaults.standard.object(forKey: key)

@@ -240,6 +240,8 @@ final class AppState {
     }
     private let codex = CodexService()
     @ObservationIgnored private var agentPreferenceSubscription: AnyCancellable?
+    /// A new design uses the agent for new designs until one is chosen for it.
+    @ObservationIgnored private var agentFollowsNewDesignPreference = false
     private let engine = EngineService()
     private var operation: Task<Void, Never>?
     private var operationID = UUID()
@@ -357,12 +359,13 @@ final class AppState {
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.adoptPreferredAgentIfUnused() } }
     }
 
-    /// The first-launch agent choice can arrive after a new window opened. Only
-    /// a design that has never sent a request follows it; others keep their own.
+    /// The agent for new designs can change after a new window opened, at the
+    /// first-launch choice or in Settings. Only a design that has never sent a
+    /// request and has no agent chosen for it follows; others keep their own.
     private func adoptPreferredAgentIfUnused() {
-        guard projectReady, !projectSavingEnabled, messages.isEmpty, revisions.isEmpty, queuedRequests.isEmpty,
-              !isWorking, editingQueuedRequestID == nil else { return }
-        selectAgentVendor(AgentVendorPreference.defaultVendor)
+        guard agentFollowsNewDesignPreference, projectReady, !projectSavingEnabled, messages.isEmpty, revisions.isEmpty,
+              queuedRequests.isEmpty, !isWorking, editingQueuedRequestID == nil else { return }
+        switchAgentVendor(to: AgentVendorPreference.defaultVendor)
     }
 
     private static let recentProjectPathKey = "lastAutosavedProjectPath"
@@ -518,6 +521,11 @@ final class AppState {
     /// this design; an agent chosen for the first time starts from its own
     /// installed configuration.
     func selectAgentVendor(_ vendor: AgentVendor) {
+        agentFollowsNewDesignPreference = false
+        switchAgentVendor(to: vendor)
+    }
+
+    private func switchAgentVendor(to vendor: AgentVendor) {
         guard vendor != codexSettings.vendor else { return }
         var settings = codexSettings
         settings.switchAgent(to: vendor)
@@ -740,6 +748,7 @@ final class AppState {
         projectionMode = .perspective
         displayMode = .edges
         codexSettings = normalizedCodexSettings(CodexProjectSettings(vendor: AgentVendorPreference.defaultVendor))
+        agentFollowsNewDesignPreference = true
         messages = []; revisions = []; selectedRevisionID = nil; recentPreviewRevisionIDs = []
         projectActivity.restore()
         resetQueueWork()
@@ -2615,6 +2624,7 @@ final class AppState {
         projectionMode = project.projectionMode ?? .perspective
         displayMode = project.displayMode ?? .edges
         codexSettings = normalizedCodexSettings(project.codexSettings ?? CodexProjectSettings())
+        agentFollowsNewDesignPreference = false
         messages = project.messages; revisions = project.revisions; recentPreviewRevisionIDs = []
         selectedRevisionID = project.selectedRevisionID ?? revisions.last?.id
         mesh = nil; builtRevisionID = nil

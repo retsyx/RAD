@@ -7,6 +7,9 @@ struct RADSettingsView: View {
     @AppStorage("workerThreads") private var threads = 0
     @ObservedObject private var cadRuntime = CADRuntimeManager.shared
     @ObservedObject private var agentPermissions = AgentPermissionController.shared
+    @AppStorage(AgentVendorPreference.preferenceKey) private var storedAgent = ""
+    /// Nil until discovery finishes, so no agent is disabled prematurely.
+    @State private var availableAgents: Set<AgentVendor>?
     @State private var folderChoice: ProjectSaveFolderChoice = .cloud
 
     private enum ProjectSaveFolderChoice: Hashable { case cloud, documents, custom, choose }
@@ -34,6 +37,21 @@ struct RADSettingsView: View {
         })
     }
 
+    private var newDesignAgent: AgentVendor {
+        AgentVendorPreference.defaultVendor(stored: AgentVendor(rawValue: storedAgent),
+                                            available: availableAgents ?? [])
+    }
+
+    /// The chosen agent remains listed after it is uninstalled; other
+    /// unavailable agents cannot be chosen.
+    private func canChooseAgent(_ agent: AgentVendor) -> Bool {
+        agent == newDesignAgent || availableAgents?.contains(agent) != false
+    }
+
+    private func refreshAvailableAgents() async {
+        availableAgents = await Task.detached(priority: .utility) { AgentVendorPreference.availableVendors() }.value
+    }
+
     var body: some View {
         Form {
             Section("Design files") {
@@ -59,6 +77,20 @@ struct RADSettingsView: View {
                     guard !Task.isCancelled else { return }
                     chooseProjectDirectory()
                     folderChoice = savedFolderChoice
+                }
+            }
+            Section("Agent") {
+                Picker("New designs", selection: Binding(get: { newDesignAgent },
+                                                         set: { AgentVendorPreference.choose($0) })) {
+                    ForEach(AgentVendor.allCases) { agent in
+                        Text(agent.displayName).tag(agent).disabled(!canChooseAgent(agent))
+                    }
+                }
+                .pickerStyle(.menu)
+                .task { await refreshAvailableAgents() }
+                // Agents are usually installed in another app while Settings stays open.
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    Task { await refreshAvailableAgents() }
                 }
             }
             Section("Agent permissions") {
