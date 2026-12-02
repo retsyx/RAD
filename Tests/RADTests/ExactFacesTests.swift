@@ -170,8 +170,6 @@ final class ExactFacesTests: XCTestCase {
             g = sin(k * x) * cos(k * y) + sin(k * y) * cos(k * z) + sin(k * z) * cos(k * x)
             result = implicit(abs(g) - 0.44, ((-25, -25, -25), (25, 25, 25)))
             """)
-        let color = try XCTUnwrap(CADSceneView.sceneBackgroundColor.usingColorSpace(.sRGB))
-        let background = SIMD3(Double(color.redComponent), Double(color.greenComponent), Double(color.blueComponent))
         var camera = CADAgentCamera()
         camera.zoom = 2
         var holes = 0
@@ -179,21 +177,49 @@ final class ExactFacesTests: XCTestCase {
             let exact = try await render(preview, projection: .perspective, view: view, camera: camera, width: 800, height: 600)
             let mesh = try await render(preview, exact: false, projection: .perspective, view: view, camera: camera,
                                         width: 800, height: 600)
-            let width = mesh.pixels.width, height = mesh.pixels.height
-            var covered = [Bool](repeating: false, count: width * height)
-            for y in 0..<height {
-                for x in 0..<width { covered[y * width + x] = simd_reduce_max(abs(mesh.pixels.rgb(x, y) - background)) > 30.0 / 255 }
-            }
-            // Background in the exact image with the mesh solid around it
-            // (silhouettes differ by the mesh's deviation).
-            for y in 3..<(height - 3) {
-                for x in 3..<(width - 3) where simd_reduce_max(abs(exact.pixels.rgb(x, y) - background)) <= 6.0 / 255 {
-                    let solid = (-3...3).allSatisfy { dy in (-3...3).allSatisfy { dx in covered[(y + dy) * width + x + dx] } }
-                    if solid { holes += 1 }
-                }
-            }
+            holes += try backgroundHoles(exact, mesh)
         }
         XCTAssertEqual(holes, 0, "background shows through exact faces where the display mesh is solid")
+    }
+
+    /// A low crown lofted 1.55 mm up to a 3.5 mm inset of a 68.5 x 44.6 mm
+    /// rim. Its field was scaled by the profiles' diagonal (82 mm), about 50
+    /// times below the distance: rays beside the crown ran out of steps and
+    /// left holes along the rim, one or two per brick of the field program.
+    func testRaysReachALowLoftOverAWideRim() async throws {
+        let preview = try await preview("""
+            outline = rect((68.5, 44.6), radius=5.2)
+            rim = outline.extrude_between(49.8, 51.1)
+            crown = outline.offset(-1).loft_to(outline.offset(-4.5), 1.55).translate(0, 0, 51.1)
+            result = union(rim, crown)
+            """)
+        var camera = CADAgentCamera()
+        camera.position = [84, 110, 120]
+        camera.target = [0, 0, 46]
+        camera.zoom = 2.7
+        let exact = try await render(preview, projection: .perspective, camera: camera, width: 800, height: 600)
+        let mesh = try await render(preview, exact: false, projection: .perspective, camera: camera, width: 800, height: 600)
+        XCTAssertEqual(try backgroundHoles(exact, mesh), 0, "background shows through exact faces where the display mesh is solid")
+    }
+
+    /// Background pixels of an exact render with the display mesh solid
+    /// within 3 pixels around them (silhouettes differ by the mesh's deviation).
+    private func backgroundHoles(_ exact: Shot, _ mesh: Shot) throws -> Int {
+        let color = try XCTUnwrap(CADSceneView.sceneBackgroundColor.usingColorSpace(.sRGB))
+        let background = SIMD3(Double(color.redComponent), Double(color.greenComponent), Double(color.blueComponent))
+        let width = mesh.pixels.width, height = mesh.pixels.height
+        var covered = [Bool](repeating: false, count: width * height)
+        for y in 0..<height {
+            for x in 0..<width { covered[y * width + x] = simd_reduce_max(abs(mesh.pixels.rgb(x, y) - background)) > 30.0 / 255 }
+        }
+        var holes = 0
+        for y in 3..<(height - 3) {
+            for x in 3..<(width - 3) where simd_reduce_max(abs(exact.pixels.rgb(x, y) - background)) <= 6.0 / 255 {
+                let solid = (-3...3).allSatisfy { dy in (-3...3).allSatisfy { dx in covered[(y + dy) * width + x + dx] } }
+                if solid { holes += 1 }
+            }
+        }
+        return holes
     }
 
     // MARK: Translucent layers

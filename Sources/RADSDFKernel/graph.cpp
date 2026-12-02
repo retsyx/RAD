@@ -448,6 +448,75 @@ double loft_spread(const rsdf_graph &graph, const uint32_t *kids, const double *
     return centred;
 }
 
+// A bound of |b - a| over the box [low, high] around a LOFT's profiles a and
+// b of height h, by branch and bound: in a cell of half diagonal r around c,
+// |b - a| <= |b(c) - a(c)| + (L_a + L_b) r. Cells whose bound exceeds the
+// largest sampled |b - a| by more than a quarter of max(that value, h) split
+// into four while a budget of samples lasts; the result is the largest bound
+// of the cells left (infinite if a profile is not finite there). Profiles
+// close to each other (a crown inset from its rim) differ far less than the
+// box's diagonal D, which would scale their loft's field down by up to D / h.
+double sampled_spread(const rsdf_graph &graph, const uint32_t *kids, const double *low, const double *high,
+                      double height) {
+    constexpr int kSide = 16;            // cells along the box's longer side at first
+    constexpr size_t kBudget = 1u << 15;  // samples of each profile
+    const double lsum = graph.nodes[kids[0]].step_lipschitz + graph.nodes[kids[1]].step_lipschitz;
+    const double ex = high[0] - low[0], ey = high[1] - low[1], longest = std::max(ex, ey);
+    if (!std::isfinite(longest) || !(ex >= 0 && ey >= 0)) return INFINITY;
+    const int nx = longest > 0 ? std::max(1, static_cast<int>(std::ceil(kSide * ex / longest))) : 1;
+    const int ny = longest > 0 ? std::max(1, static_cast<int>(std::ceil(kSide * ey / longest))) : 1;
+    double hx = 0.5 * ex / nx, hy = 0.5 * ey / ny;
+    std::vector<double> cx, cy, va, vb, upper;
+    for (int i = 0; i < nx; ++i)
+        for (int j = 0; j < ny; ++j) {
+            cx.push_back(low[0] + (2 * i + 1) * hx);
+            cy.push_back(low[1] + (2 * j + 1) * hy);
+        }
+    double best = 0, bound = 0;
+    size_t samples = 0;
+    while (!cx.empty()) {
+        const size_t n = cx.size();
+        va.resize(n);
+        vb.resize(n);
+        upper.resize(n);
+        for (size_t i = 0; i < n; i += kBatch) {
+            const int m = static_cast<int>(std::min<size_t>(kBatch, n - i));
+            eval_batch(graph, kids[0], m, &cx[i], &cy[i], nullptr, &va[i]);
+            eval_batch(graph, kids[1], m, &cx[i], &cy[i], nullptr, &vb[i]);
+        }
+        samples += n;
+        // Rounded up generously: a few operations, each within an ulp.
+        const double reach = lsum * std::hypot(hx, hy);
+        for (size_t i = 0; i < n; ++i) {
+            const double v = std::fabs(vb[i] - va[i]);
+            if (!std::isfinite(v)) return INFINITY;
+            best = std::max(best, v);
+            upper[i] = (v + reach) * (1 + 1e-12) +
+                       1e-12 * (std::fabs(va[i]) + std::fabs(vb[i]) + std::fabs(cx[i]) + std::fabs(cy[i])) + 1e-300;
+        }
+        const double allowed = best + 0.25 * std::max(best, height);
+        size_t wide = 0;
+        for (size_t i = 0; i < n; ++i) wide += upper[i] > allowed;
+        const bool split = samples + 4 * wide <= kBudget;
+        std::vector<double> next_x, next_y;
+        for (size_t i = 0; i < n; ++i) {
+            if (!split || upper[i] <= allowed) {
+                bound = std::max(bound, upper[i]);
+                continue;
+            }
+            for (int k = 0; k < 4; ++k) {
+                next_x.push_back(cx[i] + (k & 1 ? 0.5 : -0.5) * hx);
+                next_y.push_back(cy[i] + (k & 2 ? 0.5 : -0.5) * hy);
+            }
+        }
+        cx.swap(next_x);
+        cy.swap(next_y);
+        hx *= 0.5;
+        hy *= 0.5;
+    }
+    return bound;
+}
+
 // Derives bounds, distance ratios, Lipschitz bounds and evaluation constants
 // of a validated node whose children are already derived (see "bounds" above).
 void derive(rsdf_graph &graph, Node &node, const std::string &where) {
@@ -634,11 +703,14 @@ void derive(rsdf_graph &graph, Node &node, const std::string &where) {
         break;
     }
     case OP_LOFT: {
-        // The profiles' blend changes by |b - a| along z, at most the diagonal
-        // D of the box around both profiles inside it (for exact profiles
-        // everywhere): c0 = 1 / sqrt(1 + (D / (z1 - z0))^2) keeps the bound.
-        // c1 bounds |b - a| inside the box (loft_spread): a profile that may
-        // be empty steps with the slope c0 sqrt(L^2 + (c1 / (z1 - z0))^2).
+        // The profiles' blend changes by |b - a| along z, at most S = min(D,
+        // the sampled bound) inside the box around both profiles, of diagonal
+        // D: c0 = 1 / sqrt(1 + (S / (z1 - z0))^2) keeps the bound. For exact
+        // profiles S holds everywhere: outside both solids, |b - a| at p is at
+        // most its value at the nearest point of the nearer solid's surface.
+        // c1 bounds |b - a| inside the box (loft_spread, sampled_spread): where
+        // it exceeds L S (a profile that may be empty), the loft steps with
+        // the slope c0 sqrt(L^2 + (c1 / (z1 - z0))^2).
         const Node &a = graph.nodes[kids[0]], &b = graph.nodes[kids[1]];
         if (!finite_box(a) || !finite_box(b)) throw Error(where + ": LOFT needs bounded profiles");
         double low[2], high[2], extent[2];
@@ -652,13 +724,15 @@ void derive(rsdf_graph &graph, Node &node, const std::string &where) {
         node.lo[2] = p[0];
         node.hi[2] = p[1];
         const double diagonal = std::hypot(extent[0], extent[1]);
-        const double slope = diagonal / (p[1] - p[0]);
+        bool nonempty = false;
+        const double sampled = sampled_spread(graph, kids, low, high, p[1] - p[0]);
+        node.c1 = std::min(loft_spread(graph, kids, low, high, diagonal, where, nonempty), sampled);
+        const double spread = std::min(diagonal, sampled);
+        const double slope = spread / (p[1] - p[0]);
         node.c0 = 1 / std::sqrt(1 + slope * slope);
         ratio = std::min(a.ratio, b.ratio) * node.c0;
-        bool nonempty = false;
-        node.c1 = loft_spread(graph, kids, low, high, diagonal, where, nonempty);
         const double lab = std::max(a.step_lipschitz, b.step_lipschitz);
-        if (!nonempty && node.c1 > lab * diagonal) {
+        if (node.c1 > lab * spread) {
             const double z = node.c1 / (p[1] - p[0]);
             step = std::max(step, node.c0 * std::sqrt(lab * lab + z * z) * (1 + 1e-12));
         }

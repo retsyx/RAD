@@ -396,15 +396,21 @@ class EvaluationTests(KernelCase):
         z0, z1, taper = -1.0, 5.0, 1.5
         t = np.clip((p[:, 2] - z0) / (z1 - z0), 0, 1)
         w = np.abs(p[:, 2] - 2) - 3
-        loft_c = math.hypot(1, math.hypot(8, 8) / (z1 - z0))  # D: diagonal of the profiles' box
+        # The loft's blend is scaled by 1 / sqrt(1 + (S / h)^2) for a sampled
+        # bound S of |b - a| = 2, within a quarter of h = 6 above it (the box's
+        # diagonal 11.3 is far looser). On the axis at mid-height the scaled
+        # blend is -3 / loft_c.
+        loft = graph.add(LOFT, [disc, small], [z0, z1])
+        loft_c = -3 / self.k.evaluate(self.build(graph), loft, [[0, 0, 2]])[0]
+        self.assertGreaterEqual(loft_c, math.hypot(1, 2 / (z1 - z0)))
+        self.assertLessEqual(loft_c, math.hypot(1, 3.5 / (z1 - z0)))
         cases = [
             (graph.add(EXTRUDE, [disc], [z0, z1]), slab_ref(radius - 4, w)),
             (graph.add(TAPERED_EXTRUDE, [disc], [z0, z1, taper]),
              slab_ref((radius - 4 - taper * t) / math.sqrt(1 + (taper / (z1 - z0)) ** 2), w)),
             (graph.add(REVOLVE, [graph.move2(small, [6, 0])], [0]), np.hypot(radius - 6, p[:, 2]) - 2),
             (graph.add(REVOLVE, [small], [6]), np.hypot(radius - 6, p[:, 2]) - 2),
-            (graph.add(LOFT, [disc, small], [z0, z1]),
-             slab_ref(((1 - t) * (radius - 4) + t * (radius - 2)) / loft_c, w)),
+            (loft, slab_ref(((1 - t) * (radius - 4) + t * (radius - 2)) / loft_c, w)),
         ]
         for node, expected in cases:
             with self.subTest(op=graph.records[node][0]):
@@ -902,6 +908,38 @@ class BoundsAndQueryTests(KernelCase):
             step *= 1e-4 * min(height, 1) / length(step)[:, None]
             slopes = np.abs(self.k.evaluate(handle, node, p + step) - self.k.evaluate(handle, node, p)) / length(step)
             self.assertLessEqual(slopes.max(), lipschitz * (1 + 1e-6), f"height {height}")
+
+    def test_lofts_between_nearby_profiles_keep_their_fields_near_the_distance(self):
+        # A low crown inset 2 from its 30 x 20 rim, and a disc lofted to a
+        # copy shifted by 3: |b - a| stays far below the profiles' box
+        # diagonal, which must not scale the field down. The slope bound
+        # holds everywhere, far outside the profiles' box too.
+        g = Graph()
+        crown = g.add(LOFT, [g.add(RECT, [], [15, 10, 3]), g.add(RECT, [], [13, 8, 1])], [0, 1])
+        shifted = g.add(LOFT, [g.add(CIRCLE, [], [1]), g.move2(g.add(CIRCLE, [], [1]), [3, 0])], [0, 0.5])
+        ellipses = g.add(LOFT, [g.add(ELLIPSE, [], [10, 6]), g.add(ELLIPSE, [], [9, 5])], [0, 0.5])
+        handle = self.build(g)
+        for node, low, high, exact in ((crown, [-15, -10, 0], [15, 10, 1], True),
+                                       (shifted, [-1, -1, 0], [4, 1, 0.5], True),
+                                       (ellipses, [-10, -6, 0], [10, 6, 0.5], False)):
+            _, _, lipschitz = self.k.bounds(handle, node)
+            low, high = np.array(low, float), np.array(high, float)
+            size = high - low
+            # Exact profiles' bound holds everywhere; inexact ones' in their box.
+            regions = [(low, high), (low - 3 * size, high + 3 * size)] if exact else [(low, high)]
+            for lo, hi in regions:
+                p = self.rng.uniform(lo, hi, size=(100000, 3))
+                step = self.rng.normal(size=(100000, 3))
+                step *= 1e-5 / length(step)[:, None]
+                slopes = np.abs(self.k.evaluate(handle, node, p + step) - self.k.evaluate(handle, node, p)) / length(step)
+                self.assertLessEqual(slopes.max(), lipschitz * (1 + 1e-6))
+        # Just outside the crown's sloped side (x = 15 - 2 z where |y| < 7) the
+        # field stays within half of the distance (the diagonal 36 scaled it by 1 / 36).
+        z = np.linspace(0.3, 0.7, 9)
+        side = np.column_stack([15 - 2 * z + 0.25, np.zeros_like(z), z])
+        values = self.k.evaluate(handle, crown, side)
+        np.testing.assert_array_less(0.5 * 0.25 / math.sqrt(5), values)
+        np.testing.assert_array_less(values, 0.25 / math.sqrt(5) * (1 + 1e-9))
 
     def test_gradients(self):
         g = Graph()

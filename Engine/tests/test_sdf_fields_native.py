@@ -109,6 +109,25 @@ def slab_ref(d, dz):
     return np.minimum(np.maximum(d, dz), 0) + np.hypot(np.maximum(d, 0), np.maximum(dz, 0))
 
 
+LOFT_SCALE = None
+
+
+def loft_scale():
+    """The kernel's scale of the loft's blend, 1 / sqrt(1 + (S / h)^2) for its
+    sampled bound S of |b - a| (test_profile_operations checks the bound):
+    read where the blend dominates, on the axis at mid-height (-0.65 there)."""
+    global LOFT_SCALE
+    if LOFT_SCALE is None:
+        g = Graph()
+        node = write_shape(g, "loft")
+        handle = KERNEL.create(g.to_bytes())
+        try:
+            LOFT_SCALE = KERNEL.evaluate(handle, node, [[0, 0, 0.5 * sum(LOFT_Z)]])[0] / -0.65
+        finally:
+            KERNEL.lib.rsdf_graph_free(handle)
+    return LOFT_SCALE
+
+
 def shape_ref(kind, p):
     if kind == "sphere":
         return np.linalg.norm(p, axis=1) - 3.0
@@ -127,8 +146,7 @@ def shape_ref(kind, p):
         a = ellipsoid_ref(p[:, :2], LOFT_ELLIPSE)
         b = np.linalg.norm(p[:, :2], axis=1) - LOFT_CIRCLE
         t = np.clip((p[:, 2] - z0) / (z1 - z0), 0, 1)
-        slope = math.hypot(2 * LOFT_ELLIPSE[0], 2 * max(LOFT_ELLIPSE[1], LOFT_CIRCLE)) / (z1 - z0)
-        blend = ((1 - t) * a + t * b) / math.sqrt(1 + slope * slope)
+        blend = ((1 - t) * a + t * b) * loft_scale()
         return slab_ref(blend, np.abs(p[:, 2] - 0.5 * (z0 + z1)) - 0.5 * (z1 - z0))
     rotation = rotation_matrix([1, 2, 3], 40)
     local = (p - np.array([1.0, -1.0, 0.5])) @ rotation  # p_world = R p_local + t
