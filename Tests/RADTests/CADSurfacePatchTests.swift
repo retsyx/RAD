@@ -64,7 +64,7 @@ final class CADSurfacePatchTests: XCTestCase {
         let prepared = try XCTUnwrap(try CADViewportPreparedMesh.prepare(preview))
         var all = [Set<CADSurfacePatch>]()
         for solid in 0..<4 {
-            let count = try XCTUnwrap(prepared.groups[solid]).count / 3
+            let count = try XCTUnwrap(prepared.elements[solid]).count / (3 * MemoryLayout<Int32>.size)
             let patches = Set(try (0..<count).map { try XCTUnwrap(prepared.surfacePatches.patch(solid: solid, faceIndex: $0)) })
             XCTAssertTrue(patches.allSatisfy(\.isValid))
             all.append(patches)

@@ -69,7 +69,7 @@ OVERLAP_CELLS_ACROSS = 1024
 MAX_CLEARANCE_PAIRS = 8
 MAX_CLEARANCE_POSES = 361
 
-EXPORT_TRIANGLE_BUDGET = 4_000_000
+EXPORT_TRIANGLE_BUDGET = 20_000_000
 EXPORT_MINIMUM_CELL = 0.05
 EXPORT_MAXIMUM_CELL = 0.5
 EXPORT_PROBE_FACTOR = 4
@@ -98,7 +98,7 @@ THREE_MF_RELATIONSHIPS = THREE_MF_HEADER + f'''<Relationships xmlns="http://sche
 <Relationship Target="/{THREE_MF_MODEL_PATH}" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
 </Relationships>\n'''.encode("ascii")
 
-VALIDATE_TRIANGLE_BUDGET = 4_000_000
+VALIDATE_TRIANGLE_BUDGET = 20_000_000
 VALIDATE_VOLUME_CHANGE = 0.02
 MAX_WARNINGS = 24
 
@@ -1438,31 +1438,38 @@ def validate(spec, source, output, threads):
     previews, preview_cell, _ = mesh_parts(source.graph, _Labels([source.label(solid)
                                                                  for solid in range(source.solids)]),
                                            boxes, threads)
+    # Only the previews' sizes and statistics are compared.
+    shares, previews = [len(mesh.triangles) for mesh in previews], [mesh.stats for mesh in previews]
     cell = preview_cell / 2 if requested is None else requested
     warnings = []
-    estimate = sum(len(mesh.triangles) for mesh in previews) * (preview_cell / cell) ** 2
+    estimate = sum(shares) * (preview_cell / cell) ** 2
     if estimate > VALIDATE_TRIANGLE_BUDGET:
-        coarser = cell * math.sqrt(estimate / VALIDATE_TRIANGLE_BUDGET) * EXPORT_MARGIN
+        # Never coarser than the preview cell (where the preview fits the budget) or a coarser requested cell.
+        coarser = min(cell * math.sqrt(estimate / VALIDATE_TRIANGLE_BUDGET) * EXPORT_MARGIN, max(cell, preview_cell))
         warnings.append(f"Validation uses a cell size of {coarser:.4g} mm instead of {cell:.4g} mm to stay "
                         f"within {VALIDATE_TRIANGLE_BUDGET:,} triangles.")
         cell = coarser
-    parts, ok = [], True
-    shares, meshed = [len(preview.triangles) for preview in previews], 0
+    parts, ok, meshed = [], True, 0
     for solid, preview in enumerate(previews):
         label = source.label(solid)
-        mesh = source.mesh(solid, cell, threads, tolerance=PREVIEW_TOLERANCE_CELLS * cell, max_depth=PREVIEW_DEPTH,
-                           max_triangles=part_budget(shares, solid, meshed, VALIDATE_TRIANGLE_BUDGET))
-        meshed += len(mesh.triangles)
-        stats = mesh.stats
-        triangles = len(mesh.triangles)
+        # Counted and measured natively: validation needs no mesh arrays.
+        native = source.native_mesh(solid, cell, threads, tolerance=PREVIEW_TOLERANCE_CELLS * cell,
+                                    max_depth=PREVIEW_DEPTH,
+                                    max_triangles=part_budget(shares, solid, meshed, VALIDATE_TRIANGLE_BUDGET))
+        try:
+            stats = native.stats
+        finally:
+            native.close()
+        triangles = int(stats["triangle_count"])
+        meshed += triangles
         boundary = int(stats.get("boundary_edges", 0))
         nonmanifold = int(stats.get("nonmanifold_edges", 0))
         components = mesh_pieces(stats) if triangles else 0  # sealed cavities are not pieces
         cavities = int(stats.get("cavities", 0)) if triangles else 0
-        before = mesh_pieces(preview.stats)
-        preview_cavities = int(preview.stats.get("cavities", 0))
+        before = mesh_pieces(preview)
+        preview_cavities = int(preview.get("cavities", 0))
         volume = float(stats.get("volume", 0.0)) if triangles else 0.0
-        preview_volume = float(preview.stats["volume"])
+        preview_volume = float(preview["volume"])
         change = (volume - preview_volume) / preview_volume
         problems = []
         if not triangles:

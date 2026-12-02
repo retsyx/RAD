@@ -39,7 +39,8 @@ final class CADAgentTools {
     private let hiddenSolids: Set<Int>
     private let partLayout: PartLayout?
     private let initialPartColors: [String: PartColor]
-    /// Candidate previews kept per task besides the current design's.
+    /// Candidate previews kept per task besides the current design's, within
+    /// PreviewMesh.retainedTriangles.
     static let retainedCandidatePreviews = 4
     private var artifacts: [String: Artifact] = [:]
     /// Creation order decides which matching construction is newest.
@@ -1102,7 +1103,10 @@ final class CADAgentTools {
         // counts as the most recently built one.
         previewOrder.removeAll { $0 == id }
         previewOrder.append(id)
-        for old in previewOrder.dropLast(Self.retainedCandidatePreviews) where old != "current" { artifacts[old]?.preview = nil }
+        let kept = PreviewMesh.retained(previewOrder, count: Self.retainedCandidatePreviews) {
+            artifacts[$0]?.preview?.triangleCount ?? 0
+        }
+        for old in previewOrder where !kept.contains(old) && old != "current" { artifacts[old]?.preview = nil }
         previewOrder = previewOrder.filter { artifacts[$0]?.preview != nil }
         return artifact
     }

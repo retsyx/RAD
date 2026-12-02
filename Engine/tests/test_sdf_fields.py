@@ -544,13 +544,29 @@ class ReviewRegressionTests(unittest.TestCase):
 
     def test_validation_compares_sealed_cavities(self):
         # A 0.02 mm lid over a pocket is open at the preview cell and seals a
-        # cavity at the validation cell: a wall thinner than the preview.
-        result, folder = build(self, "result = box(20) - box((10, 10, 10 - 0.02), center=(0, 0, 5 - 0.01))")
-        self.assertEqual((result["partStats"][0]["components"], result["partStats"][0]["cavities"]), (1, 0))
-        report, _ = native(folder, result, "validate")
+        # cavity at the validation cell: a wall thinner than the preview. The
+        # preview (and its replay) coarsens to 0.0907 mm within 1,000,000
+        # triangles, whose half-cell lattice meets the lid.
+        from unittest import mock
+        with mock.patch.object(sdf_build, "MAX_TRIANGLES", 1_000_000):
+            result, folder = build(self, "result = box(20) - box((10, 10, 10 - 0.02), center=(0, 0, 5 - 0.01))")
+            self.assertEqual((result["partStats"][0]["components"], result["partStats"][0]["cavities"]), (1, 0))
+            report, _ = native(folder, result, "validate")
         self.assertFalse(report["ok"])
         self.assertEqual((report["parts"][0]["cavities"], report["parts"][0]["previewCavities"]), (1, 0))
         self.assertTrue([warning for warning in report["warnings"] if "1 sealed cavities" in warning], report)
+
+    def test_validation_is_never_coarser_than_the_preview(self):
+        # A budget the finer mesh would exceed coarsens validation at most to
+        # the preview cell size, where the preview fits.
+        import sdf_ops
+        from unittest import mock
+        result, folder = build(self, "result = sphere(10)")
+        with mock.patch.object(sdf_ops, "VALIDATE_TRIANGLE_BUDGET", result["partStats"][0]["triangles"] + 1000):
+            report, _ = native(folder, result, "validate")
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["cellSize"], result["mesh"]["cellSize"])
+        self.assertIn("Validation uses a cell size", report["warnings"][0])
 
     def test_points_outside_implicit_bounds_snap_onto_the_surface(self):
         # Outside its bounds an implicit() solid's field keeps a gradient away

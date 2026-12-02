@@ -178,6 +178,29 @@ struct PreviewMesh: Codable, Sendable {
         case referenceSolids, customFields
     }
 
+    /// The worker's preview limits (Engine/sdf_build.py MAX_TRIANGLES,
+    /// MAX_VERTICES and MAX_EDGE_SEGMENTS).
+    static let maximumTriangles = 20_000_000
+    static let maximumVertices = 20_000_000
+    static let maximumEdgeSegments = 1_000_000
+    /// Session caches of previews other than the shown one (history,
+    /// agent candidates) keep at most this many triangles each.
+    static let retainedTriangles = 2 * maximumTriangles
+
+    /// The entries a preview cache keeps, newest (last in `order`) first: at
+    /// most `count`, while their triangles fit `retainedTriangles`. The
+    /// newest always stays.
+    static func retained<ID: Hashable>(_ order: [ID], count: Int, triangles: (ID) -> Int) -> Set<ID> {
+        var kept = Set<ID>(), total = 0
+        for id in order.reversed() {
+            let size = triangles(id)
+            guard kept.isEmpty || (kept.count < count && total + size <= retainedTriangles) else { break }
+            kept.insert(id)
+            total += size
+        }
+        return kept
+    }
+
     var vertexCount: Int { positions.count / 3 }
     var triangleCount: Int { triangleIndices.count / 3 }
     var edgeSegmentCount: Int { edgePoints.count / 6 }

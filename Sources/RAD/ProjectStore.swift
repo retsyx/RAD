@@ -232,11 +232,23 @@ enum ProjectStore {
         catch { throw invalid(error.localizedDescription) }
     }
 
+    /// Whether in-range owners name every solid at least once.
+    private static func coversEverySolid(_ owners: [Int], solids: Int) -> Bool {
+        var seen = [Bool](repeating: false, count: solids), missing = solids
+        for owner in owners where !seen[owner] {
+            seen[owner] = true
+            missing -= 1
+            if missing == 0 { return true }
+        }
+        return missing == 0
+    }
+
     static func validatePreview(_ mesh: PreviewMesh) throws {
         guard mesh.positions.count.isMultiple(of: 3), mesh.triangleIndices.count.isMultiple(of: 3),
               mesh.edgePoints.count.isMultiple(of: 6),
-              (1...1_000_000).contains(mesh.vertexCount),
-              (1...1_000_000).contains(mesh.triangleCount), mesh.edgeSegmentCount <= 250_000,
+              (1...PreviewMesh.maximumVertices).contains(mesh.vertexCount),
+              (1...PreviewMesh.maximumTriangles).contains(mesh.triangleCount),
+              mesh.edgeSegmentCount <= PreviewMesh.maximumEdgeSegments,
               mesh.bounds.count == 6, mesh.bounds.allSatisfy(validCoordinate),
               (0..<3).allSatisfy({ mesh.bounds[$0] <= mesh.bounds[$0 + 3] }),
               (0..<3).contains(where: { mesh.bounds[$0] < mesh.bounds[$0 + 3] }),
@@ -285,7 +297,7 @@ enum ProjectStore {
         if let mapping = mesh.triangleSolids {
             guard mapping.count == mesh.triangleCount,
                   mapping.allSatisfy({ $0 >= 0 && $0 < mesh.solids }),
-                  Set(mapping) == Set(0..<mesh.solids) else {
+                  Self.coversEverySolid(mapping, solids: mesh.solids) else {
                 throw invalid("Embedded preview solid selection data is invalid.")
             }
         }

@@ -64,6 +64,25 @@ final class CADCreasePickingTests: XCTestCase {
         XCTAssertNil(projection.pick(at: SIMD2(100, 105), radius: 4) { _, _, _ in true })
     }
 
+    func testOnlyTheNearestCandidatesAreCheckedForVisibility() throws {
+        // Parallel strokes 0.1 points apart within the radius, all occluded
+        // but the farthest: a pick stops after the nearest few checks.
+        let edges = (0..<40).map { index in
+            CADCreaseEdge(solidIndex: 0, index: index, points: [[-0.5, Double(index) * 0.001, -1],
+                                                                 [0.5, Double(index) * 0.001, -1]])
+        }
+        let projection = CADCreaseProjection(edges: edges, projection: camera(orthographic: true),
+                                             placements: [:], hidden: [])
+        var checks = 0
+        let picked = projection.pick(at: SIMD2(100, 100), radius: 6) { edge, _, _ in
+            checks += 1
+            return edge.index == 39
+        }
+        XCTAssertNil(picked)
+        XCTAssertEqual(checks, CADCreaseProjection.maximumVisibilityChecks)
+        XCTAssertEqual(projection.pick(at: SIMD2(100, 100), radius: 6) { edge, _, _ in edge.index == 5 }, edges[5])
+    }
+
     func testPlacementVisibilityAndEyePlaneClipping() throws {
         let line = [[-1.0, 0, 1], [1, 0, -3]]
         let edge = CADCreaseEdge(solidIndex: 0, index: 0, points: line)

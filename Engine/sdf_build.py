@@ -25,9 +25,9 @@ import uuid
 
 from assembly_motion import AssemblyMotionError, has_control_characters, validate_motion
 
-MAX_TRIANGLES = 1_000_000
-MAX_VERTICES = 1_000_000
-MAX_EDGE_SEGMENTS = 250_000
+MAX_TRIANGLES = 20_000_000
+MAX_VERTICES = 20_000_000
+MAX_EDGE_SEGMENTS = 1_000_000
 MAX_SCRIPT_BYTES = 200_000
 MAX_GEOMETRY_BYTES = 512_000_000
 MAX_PARTS = 4096

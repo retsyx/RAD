@@ -703,16 +703,24 @@ final class CADSceneView: NSView {
         surfacePatches = prepared.surfacePatches
         creaseEdges = prepared.creaseEdges
         meshSources = [source, normalSource]
-        let groups = prepared.groups
+        let elements = prepared.elements
         modelNode.childNodes.forEach { $0.removeFromParentNode() }
         modelNode.geometry = nil
         solidNodes.removeAll()
         installedField = prepared.field
         fieldResources = nil
         let exact = Set(prepared.field?.parts.keys ?? [:].keys)
-        for solid in groups.keys.sorted() {
-            let geometry = SCNGeometry(sources: [source, normalSource],
-                                       elements: [SCNGeometryElement(indices: groups[solid]!, primitiveType: .triangles)])
+        for solid in elements.keys.sorted() {
+            let indices = elements[solid]!
+            let element = SCNGeometryElement(data: indices, primitiveType: .triangles,
+                                             primitiveCount: indices.count / (3 * MemoryLayout<Int32>.size),
+                                             bytesPerIndex: MemoryLayout<Int32>.size)
+            let geometry = SCNGeometry(sources: [source, normalSource], elements: [element])
+            // The part's own bounds. Otherwise SceneKit scans the whole shared
+            // vertex source for every geometry that uses it.
+            if let box = prepared.solidBounds[solid], box.count == 6 {
+                geometry.boundingBox = (SCNVector3(box[0], box[1], box[2]), SCNVector3(box[3], box[4], box[5]))
+            }
             let material = SCNMaterial()
             material.lightingModel = .physicallyBased
             material.diffuse.contents = NSColor(srgbRed: 0.70, green: 0.75, blue: 0.80, alpha: 1)
@@ -788,6 +796,7 @@ final class CADSceneView: NSView {
     /// displays draw partially opaque solids over the opaque scene.
     static func translucentCopy(of geometry: SCNGeometry, category: Int, visible: Bool) -> SCNNode {
         let copy = SCNGeometry(sources: geometry.sources, elements: geometry.elements)
+        copy.boundingBox = geometry.boundingBox
         let material = SCNMaterial()
         material.lightingModel = .constant
         material.isDoubleSided = true

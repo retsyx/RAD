@@ -16,6 +16,10 @@ struct CADCreaseProjection {
     private var segments = [Segment]()
     private var levels = [[SIMD2<Int>: [Int]]]()
     private static let cell = 32.0
+    /// Visibility checks (each a ray cast in the viewport) one pick spends on
+    /// its nearest candidates. Dense crease fields, such as fine textures with
+    /// their far side behind them, otherwise cost a cast per occluded stroke.
+    static let maximumVisibilityChecks = 8
 
     init(edges: [CADCreaseEdge], projection: CameraRig.Projection, placements: [Int: simd_double4x4], hidden: Set<Int>) {
         self.edges = edges
@@ -91,7 +95,8 @@ struct CADCreaseProjection {
 
     /// Visibility is tested at the candidate's projected point on the stroke,
     /// with camera-axis depth interpolated there. Several segments on a single
-    /// curve may have different visibility.
+    /// curve may have different visibility. Only the nearest
+    /// `maximumVisibilityChecks` candidates are tested.
     func pick(at cursor: SIMD2<Double>, radius: Double,
               isVisible: (CADCreaseEdge, SIMD2<Double>, Double) -> Bool) -> CADCreaseEdge? {
         guard radius.isFinite, radius >= 0, cursor.x.isFinite, cursor.y.isFinite else { return nil }
@@ -133,7 +138,7 @@ struct CADCreaseProjection {
             if $0.depth != $1.depth { return $0.depth < $1.depth }
             return $0.segment < $1.segment
         }
-        for hit in hits {
+        for hit in hits.prefix(Self.maximumVisibilityChecks) {
             let edge = edges[segments[hit.segment].edge]
             if isVisible(edge, hit.screen, hit.depth) { return edge }
         }

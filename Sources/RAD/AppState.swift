@@ -304,8 +304,9 @@ final class AppState {
         }
     }
     /// Recently displayed revisions keep their session previews for fast
-    /// history navigation. Older ones rebuild from their saved program when
-    /// shown again; previews are never part of the saved design.
+    /// history navigation, within PreviewMesh.retainedTriangles. Older ones
+    /// rebuild from their saved program when shown again; previews are never
+    /// part of the saved design.
     static let retainedRevisionPreviews = 4
     private var recentPreviewRevisionIDs: [UUID] = []
     private var projectSessionID = UUID()
@@ -2971,10 +2972,12 @@ final class AppState {
     private func retainRecentRevisionPreviews(including id: UUID) {
         recentPreviewRevisionIDs.removeAll { $0 == id }
         recentPreviewRevisionIDs.append(id)
-        let overflow = recentPreviewRevisionIDs.count - Self.retainedRevisionPreviews
-        guard overflow > 0 else { return }
-        let evicted = Set(recentPreviewRevisionIDs.prefix(overflow))
-        recentPreviewRevisionIDs.removeFirst(overflow)
+        let kept = PreviewMesh.retained(recentPreviewRevisionIDs, count: Self.retainedRevisionPreviews) { id in
+            revisions.first { $0.id == id }?.preview?.triangleCount ?? 0
+        }
+        let evicted = Set(recentPreviewRevisionIDs).subtracting(kept)
+        guard !evicted.isEmpty else { return }
+        recentPreviewRevisionIDs.removeAll { evicted.contains($0) }
         guard revisions.contains(where: { $0.preview != nil && evicted.contains($0.id) }) else { return }
         // One assignment publishes the eviction. Releasing the last copy of a
         // preview also releases its build folder.

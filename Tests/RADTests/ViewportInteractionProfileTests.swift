@@ -21,7 +21,16 @@ final class ViewportInteractionProfileTests: XCTestCase {
         XCTAssertTrue(application.setActivationPolicy(.regular))
         defer { _ = application.setActivationPolicy(previousPolicy) }
         application.finishLaunching()
-        let preview = try PreviewMesh.loadResult(at: URL(fileURLWithPath: path))
+        let startFootprint = viewportProfileFootprint()
+        var preview = try PreviewMesh.loadResult(at: URL(fileURLWithPath: path))
+        // Exact faces, as the app draws them, unless RAD_VIEWPORT_PROFILE_EXACT=0.
+        if ProcessInfo.processInfo.environment["RAD_VIEWPORT_PROFILE_EXACT"] != "0" {
+            let resultURL = URL(fileURLWithPath: path), data = try Data(contentsOf: resultURL)
+            let folder = try EngineArtifact.canonicalDirectory(resultURL.deletingLastPathComponent())
+            preview.fieldProgram = try FieldProgram.read(resultJSON: data, in: folder, solids: preview.solids)
+            preview.proxy = try? CADFieldProxyManifest.manifest(in: data)
+        }
+        let loadedFootprint = viewportProfileFootprint()
         let display = ProcessInfo.processInfo.environment["RAD_VIEWPORT_PROFILE_DISPLAY"]
             .flatMap(ViewportDisplayMode.init(rawValue:)) ?? .edges
         let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 618, height: 770))
@@ -46,7 +55,7 @@ final class ViewportInteractionProfileTests: XCTestCase {
                     solidTransforms: pose?.solidTransforms ?? [:])
         let synchronousInstallMS = (ProcessInfo.processInfo.systemUptime - preparationStarted) * 1_000
         view.layout()
-        let deadline = ContinuousClock.now + .seconds(30)
+        let deadline = ContinuousClock.now + .seconds(300)
         var preparationActorGapsMS = [Double]()
         var previousPreparationTick = preparationStarted
         while view.isPreparingResources, ContinuousClock.now < deadline {
@@ -57,6 +66,7 @@ final class ViewportInteractionProfileTests: XCTestCase {
         }
         XCTAssertFalse(view.isPreparingResources)
         let preparationMS = (ProcessInfo.processInfo.systemUptime - preparationStarted) * 1_000
+        let installedFootprint = viewportProfileFootprint()
         let beforeFirst = frames.count
         while frames.count <= beforeFirst, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertGreaterThan(frames.count, beforeFirst, "The real hosted viewport must render before profiling input.")
@@ -96,6 +106,7 @@ final class ViewportInteractionProfileTests: XCTestCase {
         let firstSurfaceHits = view.hitTest(center, options: [.categoryBitMask: 1, .ignoreHiddenNodes: false,
                                                              .searchMode: SCNHitTestSearchMode.closest.rawValue])
         let firstSurfaceCost = (ProcessInfo.processInfo.systemUptime - surfaceStart) * 1_000
+        let hitFootprint = viewportProfileFootprint()
         let coldStart = ProcessInfo.processInfo.systemUptime
         let cold = view.pickFeature(at: center)
         let coldCost = (ProcessInfo.processInfo.systemUptime - coldStart) * 1_000
@@ -142,7 +153,10 @@ final class ViewportInteractionProfileTests: XCTestCase {
             "synchronousInstallMS": synchronousInstallMS,
             "preparationMS": preparationMS,
             "preparationActorGaps": summary(preparationActorGapsMS),
-            "triangles": preview.triangles.count,
+            "triangles": preview.triangleCount,
+            "exactFaces": preview.fieldProgram != nil && preview.proxy != nil,
+            "footprintMB": ["start": startFootprint, "loaded": loadedFootprint, "installed": installedFootprint,
+                            "afterFirstHit": hitFootprint, "end": viewportProfileFootprint()],
             "solids": preview.solids,
             "vertices": preview.vertexCount,
             "segments": preview.edgeSegmentCount,
@@ -161,7 +175,9 @@ final class ViewportInteractionProfileTests: XCTestCase {
             "hover": ["durationsMS": hoverCosts, "summary": summary(hoverCosts)]
         ]
         let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
-        try data.write(to: URL(fileURLWithPath: "/tmp/rad-viewport-interaction-profile.json"), options: [.atomic])
+        let output = ProcessInfo.processInfo.environment["RAD_VIEWPORT_PROFILE_OUTPUT"]
+            ?? "/tmp/rad-viewport-interaction-profile.json"
+        try data.write(to: URL(fileURLWithPath: output), options: [.atomic])
         let dragP95 = summary(dragCosts)["p95MS"] ?? 0
         let warmP95 = summary(warmCosts)["p95MS"] ?? 0
         print("RAD viewport profile: synchronous install=\(synchronousInstallMS) ms, preparation=\(preparationMS) ms, drag p95=\(dragP95) ms, FPS=\(Double(dragFrameCount) / max(0.001, dragElapsed)), cold pick=\(coldCost) ms, warm pick p95=\(warmP95) ms")
@@ -183,6 +199,18 @@ final class ViewportInteractionProfileTests: XCTestCase {
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
             eventNumber: 1, clickCount: 1, pressure: 0))
     }
+}
+
+/// The process's physical footprint in megabytes (Activity Monitor's memory).
+func viewportProfileFootprint() -> Double {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+    let status = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+        }
+    }
+    return status == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : -1
 }
 
 /// Receives each completed live frame and its camera pose on the main actor.

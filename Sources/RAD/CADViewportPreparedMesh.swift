@@ -9,7 +9,9 @@ struct CADViewportPreparedMesh: Sendable {
     let vertexData: Data
     let normalData: Data
     let vertexCount: Int
-    let groups: [Int: [Int32]]
+    /// Each part's triangles as SceneKit element data: three Int32 vertex
+    /// indices per triangle, installed without another copy.
+    let elements: [Int: Data]
     let solidBounds: [Int: [Double]]
     let edges: [Int: CADStrokeGeometry.Prepared]
     let creaseEdges: [CADCreaseEdge]
@@ -36,7 +38,8 @@ struct CADViewportPreparedMesh: Sendable {
         let vertexCount = mesh.vertexCount, triangleCount = mesh.triangleCount
         guard validBounds(mesh.bounds),
               mesh.positions.count.isMultiple(of: 3), mesh.triangleIndices.count.isMultiple(of: 3),
-              (1...1_000_000).contains(vertexCount), (1...1_000_000).contains(triangleCount) else { return nil }
+              (1...PreviewMesh.maximumVertices).contains(vertexCount),
+              (1...PreviewMesh.maximumTriangles).contains(triangleCount) else { return nil }
         for (index, value) in mesh.positions.enumerated() {
             if index.isMultiple(of: 768) { try Task.checkCancellation() }
             guard value.isFinite, abs(value) < 1e12 else { return nil }
@@ -46,11 +49,20 @@ struct CADViewportPreparedMesh: Sendable {
             guard mesh.hasValidNormals else { return nil }
         }
         let solidMap = try validOwners(mesh.triangleSolids, count: triangleCount, solids: mesh.solids)
-        var groups = [Int: [Int32]]()
-        func appendTriangle(_ a: UInt32, _ b: UInt32, _ c: UInt32, to group: inout [Int32]) {
-            group.append(Int32(a))
-            group.append(Int32(b))
-            group.append(Int32(c))
+        // Owners are valid solid indices; size each part's array exactly.
+        var counts = [Int](repeating: 0, count: max(1, mesh.solids))
+        if let solidMap {
+            for (index, solid) in solidMap.enumerated() {
+                if index.isMultiple(of: 4_096) { try Task.checkCancellation() }
+                counts[solid] += 1
+            }
+        } else {
+            counts[0] = triangleCount
+        }
+        var parts = counts.map { count in
+            var group = [Int32]()
+            group.reserveCapacity(3 * count)
+            return group
         }
         let maximumIndex = UInt32(vertexCount)
         for index in 0..<triangleCount {
@@ -58,8 +70,14 @@ struct CADViewportPreparedMesh: Sendable {
             let offset = index * 3
             let a = mesh.triangleIndices[offset], b = mesh.triangleIndices[offset + 1], c = mesh.triangleIndices[offset + 2]
             guard a < maximumIndex, b < maximumIndex, c < maximumIndex else { return nil }
-            appendTriangle(a, b, c, to: &groups[solidMap?[index] ?? 0, default: []])
+            let solid = solidMap?[index] ?? 0
+            parts[solid].append(Int32(a))
+            parts[solid].append(Int32(b))
+            parts[solid].append(Int32(c))
         }
+        var groups = [Int: [Int32]]()
+        for (solid, group) in parts.enumerated() where !group.isEmpty { groups[solid] = group }
+        parts = []
         // SceneKit uploads Float32 attributes; the packed arrays already match.
         let vertexData = mesh.positions.withUnsafeBufferPointer { Data(buffer: $0) }
         let normalData = try mesh.vertexNormals.map { normals in normals.withUnsafeBufferPointer { Data(buffer: $0) } }
@@ -87,7 +105,7 @@ struct CADViewportPreparedMesh: Sendable {
             }
         }
 
-        let segmentCount = mesh.edgePoints.count.isMultiple(of: 6) ? min(mesh.edgeSegmentCount, 250_000) : 0
+        let segmentCount = mesh.edgePoints.count.isMultiple(of: 6) ? min(mesh.edgeSegmentCount, PreviewMesh.maximumEdgeSegments) : 0
         let owners = try validOwners(mesh.edgeSolids, count: mesh.edgeSegmentCount, solids: mesh.solids)
         let surfaces = try CADStrokeSurface.matchingCancellable(mesh)
         // Group segment indices by owner; the stroke buffers read the packed
@@ -113,8 +131,9 @@ struct CADViewportPreparedMesh: Sendable {
             : CADSurfacePatches()
         let field = try CADFieldGeometry.prepare(mesh, solidBounds: solidBounds)
         try Task.checkCancellation()
+        let elements = groups.mapValues { group in group.withUnsafeBufferPointer { Data(buffer: $0) } }
         return Self(mesh: mesh, vertexData: vertexData, normalData: normalData, vertexCount: vertexCount,
-                    groups: groups, solidBounds: solidBounds, edges: edges, creaseEdges: creaseEdges,
+                    elements: elements, solidBounds: solidBounds, edges: edges, creaseEdges: creaseEdges,
                     surfacePatches: surfacePatches, hasOwnedEdges: owners != nil, field: field)
     }
 
@@ -128,7 +147,7 @@ struct CADViewportPreparedMesh: Sendable {
     fileprivate func presenting(_ mesh: PreviewMesh) -> Self? {
         guard Self.validBounds(mesh.bounds) else { return nil }
         return Self(mesh: mesh, vertexData: vertexData, normalData: normalData, vertexCount: vertexCount,
-                    groups: groups, solidBounds: solidBounds, edges: edges, creaseEdges: creaseEdges,
+                    elements: elements, solidBounds: solidBounds, edges: edges, creaseEdges: creaseEdges,
                     surfacePatches: surfacePatches, hasOwnedEdges: hasOwnedEdges, field: field)
     }
 

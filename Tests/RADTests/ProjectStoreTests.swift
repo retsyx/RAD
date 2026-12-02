@@ -219,7 +219,7 @@ final class ProjectStoreTests: XCTestCase {
         nonfinite = project(); nonfinite.revisions[0].preview!.bounds[0] = -.infinity
         XCTAssertThrowsError(try ProjectStore.encode(nonfinite))
         var excessive = preview()
-        excessive.vertices = Array(repeating: [0, 0, 0], count: 1_000_001)
+        excessive.positions = [Float](repeating: 0, count: 3 * (PreviewMesh.maximumVertices + 1))
         XCTAssertThrowsError(try ProjectStore.validatePreview(excessive))
     }
 

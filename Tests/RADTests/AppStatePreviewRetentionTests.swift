@@ -30,6 +30,17 @@ final class AppStatePreviewRetentionTests: XCTestCase {
         XCTAssertEqual(state.revisions.filter { $0.preview != nil }.count, AppState.retainedRevisionPreviews)
     }
 
+    func testPreviewCachesKeepTheNewestWithinTheTriangleBudget() {
+        let budget = PreviewMesh.retainedTriangles
+        let sizes = ["a": budget / 2, "b": budget / 4, "c": budget / 2, "d": 10, "e": budget * 2]
+        // Newest last: d, c and b fit; a would overflow, so it and everything older go.
+        XCTAssertEqual(PreviewMesh.retained(["a", "b", "c", "d"], count: 4) { sizes[$0]! }, ["b", "c", "d"])
+        XCTAssertEqual(PreviewMesh.retained(["a", "d"], count: 4) { sizes[$0]! }, ["a", "d"])
+        XCTAssertEqual(PreviewMesh.retained(["b", "d", "a"], count: 2) { sizes[$0]! }, ["a", "d"])
+        // The newest stays even beyond the budget.
+        XCTAssertEqual(PreviewMesh.retained(["d", "e"], count: 4) { sizes[$0]! }, ["e"])
+    }
+
     private func preview(path: String) -> PreviewMesh {
         PreviewMesh(vertices: [[0, 0, 0], [1, 0, 0], [0, 1, 0]], triangles: [[0, 1, 2]], edges: [],
                     bounds: [0, 0, 0, 1, 1, 0], volume: 0, area: 0.5, solids: 1,

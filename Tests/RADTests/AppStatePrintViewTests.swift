@@ -209,7 +209,7 @@ final class AppStatePrintViewTests: XCTestCase {
     }
 
     private func firstPatch(in prepared: CADViewportPreparedMesh, solid: Int) throws -> CADSurfacePatch {
-        let count = try XCTUnwrap(prepared.groups[solid]).count / 3
+        let count = try XCTUnwrap(prepared.elements[solid]).count / (3 * MemoryLayout<Int32>.size)
         return try XCTUnwrap((0..<count).lazy.compactMap { prepared.surfacePatches.patch(solid: solid, faceIndex: $0) }.first)
     }
 

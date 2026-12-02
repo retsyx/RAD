@@ -728,7 +728,7 @@ class BuildTests(unittest.TestCase):
         self.assertAlmostEqual(plain["volume"], 1000, delta=0.5)
         self.assertAlmostEqual(plain["area"], 600, delta=0.5)
         rules = sdf_build.validation_rules(radsdf.kernel_version())
-        for fragment in (f"kernel={radsdf.kernel_version()}", "cells=256", "triangles=1000000", "crease=35",
+        for fragment in (f"kernel={radsdf.kernel_version()}", "cells=256", "triangles=20000000", "crease=35",
                          "refine=6"):
             self.assertIn(fragment, rules)
 
@@ -809,11 +809,13 @@ m.couple("geneva", drive, index, **geneva(N))
                 self.assertFalse((Path(directory) / "model.rsdf").exists())
 
     def test_the_preview_budget_coarsens_the_cell_size(self):
-        _, _, result, arrays = self.build("result = box(1).grid_array((8, 8, 8), (2, 2, 2))", threads=8)
+        from unittest import mock
+        with mock.patch.object(sdf_build, "MAX_TRIANGLES", 1_000_000):
+            _, _, result, arrays = self.build("result = box(1).grid_array((8, 8, 8), (2, 2, 2))", threads=8)
         default = 15 / 256
         self.assertGreater(result["mesh"]["cellSize"], default)
-        self.assertLessEqual(len(arrays["triangles"]), sdf_build.MAX_TRIANGLES)
-        self.assertGreater(len(arrays["triangles"]), sdf_build.MAX_TRIANGLES / 2)
+        self.assertLessEqual(len(arrays["triangles"]), 1_000_000)
+        self.assertGreater(len(arrays["triangles"]), 1_000_000 / 2)
         self.assertIn("instead of 0.05859 mm", result["warnings"][0])
         self.assertIn("The design has 512 disconnected pieces", result["warnings"][1])
         self.assertAlmostEqual(result["volume"], 512, delta=1)
@@ -847,7 +849,9 @@ m.couple("geneva", drive, index, **geneva(N))
             return radsdf.Mesh(np.zeros((sdf_build.MAX_VERTICES + 1, 3)), np.tile([0.0, 0.0, 1.0], (
                 sdf_build.MAX_VERTICES + 1, 1)), mesh.triangles, mesh.creases, mesh.stats)
         from unittest import mock
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(sdf_build, "_mesh_part", dense):
+        with (tempfile.TemporaryDirectory() as directory, mock.patch.object(sdf_build, "_mesh_part", dense),
+              mock.patch.object(sdf_build, "MAX_TRIANGLES", 1_000_000),
+              mock.patch.object(sdf_build, "MAX_VERTICES", 1_000_000)):
             with self.assertRaisesRegex(ModelError, "too detailed to preview within 1,000,000 triangles"):
                 sdf_build.build(spec("result = [sphere(2), sphere(2, center=(9, 0, 0))]"), Path(directory),
                                 Path(directory), 2)

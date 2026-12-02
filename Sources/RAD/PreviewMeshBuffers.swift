@@ -7,7 +7,11 @@ import Foundation
 /// straight into its array, without an intermediate text or byte buffer.
 enum PreviewMeshBuffers {
     static let fileName = "mesh.bin"
-    static let maximumBytes = 256_000_000
+    /// Every display section at the worker's preview limits (4-byte values:
+    /// positions and normals, triangles and owners, crease segments and
+    /// owners) and the largest proxies CADFieldGeometry accepts.
+    static let maximumBytes = 4 * (6 * PreviewMesh.maximumVertices + 4 * PreviewMesh.maximumTriangles
+        + 7 * PreviewMesh.maximumEdgeSegments + 7 * CADFieldGeometry.maximumProxyElements)
     static let sectionNames: Set<String> = ["positions", "normals", "triangles", "edges", "triangleSolids", "edgeSolids",
                                             "proxyPositions", "proxyTriangles", "proxySolids"]
 

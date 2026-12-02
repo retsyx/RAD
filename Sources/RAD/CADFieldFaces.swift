@@ -56,6 +56,9 @@ struct CADFieldGeometry: Sendable {
     let parts: [Int: Part]
     let gpu: CADFieldGPU
 
+    /// The most proxy vertices, and proxy triangles, a preview may carry.
+    static let maximumProxyElements = 4_000_000
+
     /// The proxies of a validated preview, or nil when the build has none.
     /// Parts whose proxy or program record is unusable keep mesh rendering.
     static func prepare(_ mesh: PreviewMesh, solidBounds: [Int: [Double]]) throws -> CADFieldGeometry? {
@@ -63,8 +66,8 @@ struct CADFieldGeometry: Sendable {
               let records = manifest.parts, let positions = mesh.proxyPositions,
               let triangles = mesh.proxyTriangleIndices, let owners = mesh.proxySolids,
               positions.count.isMultiple(of: 3), triangles.count.isMultiple(of: 3),
-              owners.count == triangles.count / 3, !owners.isEmpty, positions.count / 3 <= 4_000_000,
-              owners.count <= 4_000_000, program.parts.count == mesh.solids else { return nil }
+              owners.count == triangles.count / 3, !owners.isEmpty, positions.count / 3 <= maximumProxyElements,
+              owners.count <= maximumProxyElements, program.parts.count == mesh.solids else { return nil }
         for (index, value) in positions.enumerated() {
             if index.isMultiple(of: 4_096) { try Task.checkCancellation() }
             guard value.isFinite, abs(value) < 1e9 else { return nil }
