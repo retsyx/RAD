@@ -1197,13 +1197,17 @@ private:
             for (uint32_t v = first; v < first + n; ++v) vertex_leaf_[v] = static_cast<uint32_t>(i);
             const uint32_t previous = leaf_reused_[i];
             if (previous != kNone) {
-                const uint32_t from = cache_.first_vertex[previous];
-                std::copy_n(&cache_.positions[3 * size_t(from)], 3 * n, &vertex_positions_[3 * size_t(first)]);
-                std::copy_n(&cache_.marks[from], n, &vertex_marks_[first]);
-                std::copy_n(&cache_.residuals[from], n, &vertex_residuals_[first]);
-                std::copy_n(&cache_.values[from], n, &vertex_values_[first]);
-                std::copy_n(&cache_.slopes[from], n, &vertex_slopes_[first]);
-                std::copy_n(&cache_.normals[3 * size_t(from)], 3 * n, &vertex_normals_[3 * size_t(first)]);
+                // An empty leaf at the end of either pass's vertices would
+                // index one past it.
+                if (n != 0) {
+                    const uint32_t from = cache_.first_vertex[previous];
+                    std::copy_n(&cache_.positions[3 * size_t(from)], 3 * n, &vertex_positions_[3 * size_t(first)]);
+                    std::copy_n(&cache_.marks[from], n, &vertex_marks_[first]);
+                    std::copy_n(&cache_.residuals[from], n, &vertex_residuals_[first]);
+                    std::copy_n(&cache_.values[from], n, &vertex_values_[first]);
+                    std::copy_n(&cache_.slopes[from], n, &vertex_slopes_[first]);
+                    std::copy_n(&cache_.normals[3 * size_t(from)], 3 * n, &vertex_normals_[3 * size_t(first)]);
+                }
                 if (leaf_table_[i] != kNone)
                     std::copy_n(&cache_.tables[size_t(kSlots) * cache_.table[previous]], kSlots,
                                 &tables_[size_t(kSlots) * leaf_table_[i]]);
