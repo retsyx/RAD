@@ -246,6 +246,12 @@ final class ViewportPointTests: XCTestCase {
             view.update(mesh: preview, mode: .shaded, grid: false, command: nil, selectedSolids: [],
                         hiddenSolids: [1], projection: projection)
             if case .edge = view.pickFeature(at: center) { XCTFail("Shaded mode hides the ordinary crease lines.") }
+            view.update(mesh: preview, mode: .translucent, grid: false, command: nil, selectedSolids: [],
+                        hiddenSolids: [1], projection: projection)
+            if case .edge = view.pickFeature(at: center) { XCTFail("Translucent mode hides the ordinary crease lines.") }
+            view.update(mesh: preview, mode: .translucent, grid: false, command: nil, selectedSolids: [],
+                        hiddenSolids: [], projection: projection, selectedEdges: [edge])
+            XCTAssertEqual(view.pickFeature(at: center), .edge(edge), "A selected edge stays toggleable in translucent mode.")
             view.update(mesh: preview, mode: .wireframe, grid: false, command: nil, selectedSolids: [],
                         hiddenSolids: [], projection: projection)
             XCTAssertEqual(view.pickFeature(at: center), .edge(edge), "Wireframe exposes lines behind faces.")

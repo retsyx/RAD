@@ -19,6 +19,8 @@ enum ViewportDisplayMode: String, Codable, Sendable, CaseIterable, Identifiable 
         case .wireframe: return "Wireframe"
         }
     }
+    /// Whether ordinary crease edges are drawn and can be hovered or picked.
+    var showsEdges: Bool { self == .edges || self == .wireframe }
 }
 
 struct ViewportCommand: Equatable {
@@ -958,7 +960,7 @@ final class CADSceneView: NSView {
     private func updateModelVisibility() {
         let hidden = !hasModel || isPreparingResources
         if modelNode.isHidden != hidden { modelNode.isHidden = hidden }
-        let edgesHidden = hidden || mode == .shaded
+        let edgesHidden = hidden || !mode.showsEdges
         if edgeNode.isHidden != edgesHidden { edgeNode.isHidden = edgesHidden }
     }
 
@@ -1236,7 +1238,6 @@ final class CADSceneView: NSView {
             node.geometry?.firstMaterial?.diffuse.contents = mode == .wireframe ? solid.flatMap { assignedColor(for: $0) } ?? NSColor(srgbRed: 0.70, green: 0.75, blue: 0.80, alpha: 1)
                 : Self.edgeInk
             node.geometry?.firstMaterial?.readsFromDepthBuffer = mode != .wireframe
-            node.geometry?.firstMaterial?.transparency = translucent ? 0.8 : 1
         }
         for node in modelNode.childNodes {
             guard let solid = solidIndex(of: node) else { continue }
@@ -2241,7 +2242,7 @@ final class CADSceneView: NSView {
             return .marker(index)
         }
         if precisePoint { return surfacePoint(at: point).map(CADViewportPick.point) }
-        if !creaseEdges.isEmpty, mode != .shaded || !selectedEdges.isEmpty, let projection = pickingProjection() {
+        if !creaseEdges.isEmpty, mode.showsEdges || !selectedEdges.isEmpty, let projection = pickingProjection() {
             if creaseProjection == nil {
                 creaseProjection = CADCreaseProjection(edges: creaseEdges, projection: projection,
                                                       placements: solidMatrices, hidden: hiddenSolids)
@@ -2249,7 +2250,7 @@ final class CADSceneView: NSView {
             if let edge = creaseProjection?.pick(at: cursor, radius: 6, isVisible: { edge, screen, depth in
                 // The selection overlay remains visible in every display mode.
                 if self.selectedEdges.contains(edge) { return true }
-                if self.mode == .shaded { return false }
+                if !self.mode.showsEdges { return false }
                 // Wireframe strokes draw through solids. In shaded views the
                 // front surface at the closest point on the line occludes it.
                 guard self.mode != .wireframe,

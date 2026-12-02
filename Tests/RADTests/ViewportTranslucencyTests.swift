@@ -185,6 +185,50 @@ final class ViewportTranslucencyTests: XCTestCase {
             "Returning to Edges must restore opaque depth-tested faces.")
     }
 
+    /// Translucent display omits ordinary crease edges, which return with
+    /// the edges display.
+    @MainActor
+    func testTranslucentDisplayDrawsNoEdges() async throws {
+        _ = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let view = CADSceneView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
+        view.layout()
+        let preview = PreviewMesh(vertices: [[-2, -2, 0], [2, -2, 0], [2, 2, 0], [-2, 2, 0]],
+                                  triangles: [[0, 1, 2], [0, 2, 3]], edges: [[-1.5, 0, 0, 1.5, 0, 0]],
+                                  bounds: [-2, -2, 0, 2, 2, 0], volume: 0, area: 16, solids: 1,
+                                  buildSeconds: 0, threads: 1, buildID: "/tmp/viewport-translucent-edges-test",
+                                  triangleSolids: [0, 0], edgeSolids: [0])
+        /// The darkest luminance across the stroke at a point on the edge,
+        /// and on the plate to either side.
+        func edgeAndFace(_ mode: ViewportDisplayMode) async throws -> (edge: Double, face: Double) {
+            view.update(mesh: preview, mode: mode, grid: false, command: ViewportCommand(.top),
+                        selectedSolids: [], hiddenSolids: [])
+            let deadline = ContinuousClock.now + .seconds(10)
+            while view.isPreparingResources, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertFalse(view.isPreparingResources)
+            let png = try await CADAgentRenderer.capturePNG(view: view)
+            let image = try XCTUnwrap(NSBitmapImageRep(data: png))
+            func darkest(_ position: SCNVector3) throws -> Double {
+                let projected = view.projectPoint(position)
+                let x = Int(projected.x.rounded()), y = image.pixelsHigh - 1 - Int(projected.y.rounded())
+                return try (-3...3).map { offset in
+                    let color = try XCTUnwrap(image.colorAt(x: x, y: y + offset)?.usingColorSpace(.sRGB))
+                    return Double(color.redComponent + color.greenComponent + color.blueComponent) / 3
+                }.min()!
+            }
+            // Lighting varies across the plate, so compare with both sides.
+            let sides = (try darkest(SCNVector3(0.5, -0.25, 0)) + darkest(SCNVector3(0.5, 0.25, 0))) / 2
+            return (try darkest(SCNVector3(0.5, 0, 0)), sides)
+        }
+        let edges = try await edgeAndFace(.edges)
+        XCTAssertLessThan(edges.edge, edges.face - 0.2, "The edges display draws the crease.")
+        let translucent = try await edgeAndFace(.translucent)
+        XCTAssertEqual(translucent.edge, translucent.face, accuracy: 0.01, "The translucent display draws no crease.")
+        let restored = try await edgeAndFace(.edges)
+        XCTAssertEqual(restored.edge, edges.edge, accuracy: 0.02, "Leaving the translucent display restores the crease.")
+    }
+
     private func layeredFaces() -> PreviewMesh {
         PreviewMesh(vertices: [[-2, -2, 1], [2, -2, 1], [2, 2, 1], [-2, 2, 1],
                                [-2, -2, 0], [2, -2, 0], [2, 2, 0], [-2, 2, 0]],
