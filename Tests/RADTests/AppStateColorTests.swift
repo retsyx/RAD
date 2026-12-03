@@ -62,6 +62,61 @@ final class AppStateColorTests: XCTestCase {
     }
 
     @MainActor
+    func testColorEditorPreviewsInTheViewportOnlyAndKeepsItsParts() throws {
+        let state = state()
+        state.selectPartNodes(["base", "board"])
+        state.beginPartColorEdit(for: "base")
+        let editor = try XCTUnwrap(state.partColorEditor)
+        XCTAssertEqual(state.partColorEditorSolids, [0, 2])
+        state.previewPartColor(PartColorChoice(hue: red, opacity: 0.5), editor: editor.id)
+        let previewed = PartColor(red: 0.8, green: 0.3, blue: 0.25, alpha: 0.5)
+        XCTAssertEqual(state.viewportSolidColors, [0: previewed, 2: previewed])
+        XCTAssertEqual(state.solidColors, [:], "A preview is not a saved color.")
+        XCTAssertNil(state.revisions[0].partColors)
+        XCTAssertEqual(state.recentPartColors, [])
+
+        state.selectPartNodes(["lid"])
+        XCTAssertEqual(state.partColorEditorSolids, [0, 2], "Selecting other parts does not retarget an open editor.")
+        state.applyPartColorEdit(PartColorChoice(hue: blue, opacity: nil), editor: editor.id)
+        XCTAssertNil(state.partColorEditor)
+        XCTAssertEqual(state.solidColors, [0: blue, 2: blue])
+        XCTAssertEqual(state.viewportSolidColors, state.solidColors)
+        XCTAssertEqual(state.recentPartColors, [blue])
+    }
+
+    @MainActor
+    func testClosedReplacedOrStaleColorEditorChangesNothing() throws {
+        let state = state()
+        state.beginPartColorEdit(for: "lid")
+        let cancelled = try XCTUnwrap(state.partColorEditor)
+        state.previewPartColor(PartColorChoice(hue: red, opacity: nil), editor: cancelled.id)
+        state.endPartColorEdit(cancelled.id)
+        XCTAssertNil(state.partColorEditor)
+        XCTAssertEqual(state.viewportSolidColors, [:])
+
+        state.beginPartColorEdit(for: "lid")
+        let replaced = try XCTUnwrap(state.partColorEditor)
+        state.previewPartColor(PartColorChoice(hue: red, opacity: nil), editor: replaced.id)
+        state.beginPartColorEdit(for: "board")
+        XCTAssertEqual(state.viewportSolidColors, [:], "Opening another editor drops the earlier preview.")
+        state.previewPartColor(PartColorChoice(hue: red, opacity: nil), editor: replaced.id)
+        state.applyPartColorEdit(PartColorChoice(hue: red, opacity: nil), editor: replaced.id)
+        state.endPartColorEdit(replaced.id)
+        XCTAssertEqual(state.partColorEditor?.nodeID, "board")
+        XCTAssertEqual(state.viewportSolidColors, [:])
+        XCTAssertNil(state.revisions[0].partColors)
+
+        let editor = try XCTUnwrap(state.partColorEditor)
+        state.previewPartColor(PartColorChoice(hue: blue, opacity: nil), editor: editor.id)
+        let parts = state.partTree
+        let other = ProjectRevision(model: .bracket, partLayout: PartLayout(nodes: parts), parts: parts)
+        state.revisions.append(other)
+        state.selectedRevisionID = other.id
+        XCTAssertNil(state.partColorEditor, "Changing versions closes the editor.")
+        XCTAssertEqual(state.viewportSolidColors, [:])
+    }
+
+    @MainActor
     func testFolderColorIncludesItsOwnGeometryAndDescendantsAndSurvivesOrganization() {
         let state = state()
         state.setPartColor(blue, for: "case")

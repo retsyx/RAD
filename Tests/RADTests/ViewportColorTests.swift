@@ -94,6 +94,26 @@ final class ViewportColorTests: XCTestCase {
     }
 
     @MainActor
+    func testSelectedPartsUnderColorEditShowTheirColor() async throws {
+        let view = try makeView(), preview = mesh()
+        view.update(mesh: preview, mode: .edges, grid: false, command: nil,
+                    selectedSolids: [0, 1], hiddenSolids: [], solidColors: [0: coral, 1: teal], colorEditedSolids: [0])
+        try await waitForPreparation(view)
+        let edited = try XCTUnwrap(node("solid:0", in: view).geometry?.firstMaterial)
+        let selected = try XCTUnwrap(node("solid:1", in: view).geometry?.firstMaterial)
+        let selectionFill = PartColor(red: 0.92, green: 0.61, blue: 0.24)
+        try assertColor(edited, equals: coral)
+        try assertColor(selected, equals: selectionFill)
+
+        view.update(mesh: preview, mode: .edges, grid: false, command: nil,
+                    selectedSolids: [0, 1], hiddenSolids: [], solidColors: [0: teal, 1: teal], colorEditedSolids: [0])
+        try assertColor(edited, equals: teal)
+        view.update(mesh: preview, mode: .edges, grid: false, command: nil,
+                    selectedSolids: [0, 1], hiddenSolids: [], solidColors: [0: teal, 1: teal])
+        try assertColor(edited, equals: selectionFill)
+    }
+
+    @MainActor
     func testColorOnlyUpdatesReusePreparedGeometryAndUnchangedColorsDoNotRedraw() async throws {
         let view = try makeView()
         let preview = mesh()

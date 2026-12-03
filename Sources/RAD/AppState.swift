@@ -29,6 +29,7 @@ final class AppState {
         didSet {
             if selectedRevisionID != oldValue {
                 cancelAssemblyGrab()
+                endPartColorEdit()
                 if pendingRequestSelection?.revisionID != selectedRevisionID { cancelRequestSelection() }
                 agentStateGeneration &+= 1; scheduleProjectThumbnail()
             }
@@ -85,6 +86,20 @@ final class AppState {
         didSet { if projectName != oldValue { agentStateGeneration &+= 1 } }
     }
     private(set) var recentPartColors: [PartColor] = []
+    /// The open part color editor. It keeps the parts it opened for, so a
+    /// viewport selection made while it stays open does not retarget it.
+    struct PartColorEditor {
+        let id = UUID()
+        /// The parts sidebar row presenting it.
+        let nodeID: String
+        let revisionID: UUID
+        /// Physical part IDs.
+        let targetIDs: [String]
+        let selection: PartColorSelection
+    }
+    private(set) var partColorEditor: PartColorEditor?
+    /// The open editor's uncommitted choice, shown only in the viewport.
+    private(set) var partColorPreview: PartColorChoice?
     private(set) var partsPaneFraction = 0.75
     var error: String?
     var displayMode: ViewportDisplayMode = .edges {
@@ -460,6 +475,22 @@ final class AppState {
     var solidColors: [Int: PartColor] {
         guard let revision = revisions.first(where: { $0.id == selectedRevisionID }) else { return [:] }
         return PartColorState.solidColors(in: partTree, overrides: revision.partColors ?? [:])
+    }
+    /// The selected version's colors with the color editor's uncommitted choice.
+    var viewportSolidColors: [Int: PartColor] {
+        guard let editor = partColorEditor, editor.revisionID == selectedRevisionID, let choice = partColorPreview,
+              let revision = revisions.first(where: { $0.id == selectedRevisionID }) else { return solidColors }
+        let current = Self.completePartColors(in: partTree, stored: revision.partColors ?? [:])
+        var colors = revision.partColors ?? [:]
+        for id in editor.targetIDs { colors[id] = choice.applied(to: current[id] ?? PartColorState.defaultFinish) }
+        return PartColorState.solidColors(in: partTree, overrides: colors)
+    }
+    /// Solids the open color editor changes. The viewport shows their color
+    /// rather than the selection fill.
+    var partColorEditorSolids: Set<Int> {
+        guard let editor = partColorEditor, editor.revisionID == selectedRevisionID else { return [] }
+        let ids = Set(editor.targetIDs)
+        return Set(partTree.flatMap(\.flattened).filter { ids.contains($0.id) }.flatMap(\.solidIndices))
     }
     private var currentSolidCount: Int {
         guard let revision = revisions.first(where: { $0.id == selectedRevisionID }) else { return 0 }
@@ -2142,8 +2173,11 @@ final class AppState {
     /// Applies a color picker choice to every target part, keeping each part's
     /// current value of a channel the choice leaves unchanged.
     func setPartColor(_ choice: PartColorChoice, for nodeID: String) {
+        setPartColor(choice, targets: colorTargets(for: nodeID))
+    }
+
+    private func setPartColor(_ choice: PartColorChoice, targets: [PartNode]) {
         guard choice.isValid, let index = revisions.firstIndex(where: { $0.id == selectedRevisionID }) else { return }
-        let targets = colorTargets(for: nodeID)
         guard !targets.isEmpty else { return }
         let current = Self.completePartColors(in: partTree, stored: revisions[index].partColors ?? [:])
         var colors = revisions[index].partColors ?? [:]
@@ -2163,6 +2197,39 @@ final class AppState {
         revisions[index].partColors = colors.isEmpty ? nil : colors
         recentPartColors = recent
         autosave()
+    }
+
+    /// Opens the color editor for the parts a sidebar row's context menu targets.
+    func beginPartColorEdit(for nodeID: String) {
+        guard let revisionID = selectedRevisionID else { return }
+        let targets = colorTargets(for: nodeID)
+        guard !targets.isEmpty else { return }
+        partColorPreview = nil
+        partColorEditor = PartColorEditor(nodeID: nodeID, revisionID: revisionID, targetIDs: targets.map(\.id),
+                                          selection: partColorSelection(for: nodeID))
+    }
+
+    func previewPartColor(_ choice: PartColorChoice, editor id: UUID) {
+        guard partColorEditor?.id == id, choice.isValid else { return }
+        partColorPreview = choice
+    }
+
+    func applyPartColorEdit(_ choice: PartColorChoice, editor id: UUID) {
+        guard let editor = partColorEditor, editor.id == id else { return }
+        endPartColorEdit()
+        guard editor.revisionID == selectedRevisionID else { return }
+        let ids = Set(editor.targetIDs)
+        setPartColor(choice, targets: partTree.flatMap(\.flattened).filter { ids.contains($0.id) && !$0.solidIndices.isEmpty })
+    }
+
+    /// Closes the editor without changing any part.
+    func endPartColorEdit(_ id: UUID) {
+        if partColorEditor?.id == id { endPartColorEdit() }
+    }
+
+    private func endPartColorEdit() {
+        partColorEditor = nil
+        partColorPreview = nil
     }
 
     /// Apply only a successful turn's staged display edits to its captured

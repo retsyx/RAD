@@ -116,9 +116,6 @@ private struct PartTreeItem: View {
     let onRename: (PartNode) -> Void
     /// Every descendant body, computed once per row instead of on each use.
     private let solids: Set<Int>
-    @State private var showingColorPicker = false
-    @State private var colorRevisionID: UUID?
-    @State private var colorProjectID: UUID?
     @FocusState private var renameFocused: Bool
 
     init(node: PartNode, state: AppState, collapsedFolderIDs: Set<String>, partDrop: PartDropState,
@@ -183,15 +180,9 @@ private struct PartTreeItem: View {
             PartActionsMenu(state: state, node: node, onNewFolder: onNewFolder, onRename: onRename,
                             onColor: { _ in
                                 onFinishRename(false)
-                                colorRevisionID = state.selectedRevisionID
-                                colorProjectID = state.projectEditingID
-                                showingColorPicker = true
+                                state.beginPartColorEdit(for: node.id)
                             })
         }
-        .onChange(of: state.selectedRevisionID) { _, _ in showingColorPicker = false }
-        .onChange(of: state.projectEditingID) { _, _ in showingColorPicker = false }
-        .onChange(of: state.selectedSolids) { _, _ in showingColorPicker = false }
-        .onChange(of: state.featureSelectedSolids) { _, _ in showingColorPicker = false }
     }
 
     private var row: some View {
@@ -270,17 +261,20 @@ private struct PartTreeItem: View {
         }
         .background(selection.isSelected ? Palette.accent.opacity(selection.isFull ? 0.13 : 0.07) : .clear,
                     in: RoundedRectangle(cornerRadius: 5))
-        .popover(isPresented: $showingColorPicker, arrowEdge: .trailing) { colorPicker }
+        // The color editor stays open across selections; it keeps its parts.
+        .background {
+            PersistentPopoverAnchor(presentation: state.partColorEditor.flatMap { $0.nodeID == node.id ? $0.id : nil },
+                                    arrowEdge: .maxX, onClose: { state.endPartColorEdit($0) }) { colorPicker }
+        }
     }
 
-    private var colorPicker: some View {
-        PartColorPicker(selection: state.partColorSelection(for: node.id), recentColors: state.recentPartColors,
-                        onApply: { choice in
-                            if colorRevisionID == state.selectedRevisionID, colorProjectID == state.projectEditingID {
-                                state.setPartColor(choice, for: node.id)
-                            }
-                            showingColorPicker = false
-                        }, onCancel: { showingColorPicker = false })
+    @ViewBuilder private var colorPicker: some View {
+        if let editor = state.partColorEditor {
+            PartColorPicker(selection: editor.selection, recentColors: state.recentPartColors,
+                            onPreview: { state.previewPartColor($0, editor: editor.id) },
+                            onApply: { state.applyPartColorEdit($0, editor: editor.id) },
+                            onCancel: { state.endPartColorEdit(editor.id) })
+        }
     }
 
     private var isRenaming: Bool { renamingNodeID == node.id }
