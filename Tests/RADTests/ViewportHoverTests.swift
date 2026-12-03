@@ -120,6 +120,46 @@ final class ViewportHoverTests: XCTestCase {
     }
 
     @MainActor
+    func testHoverIgnoresThePointerOverAnotherRADWindow() async throws {
+        let view = try await readyView()
+        let screen = try XCTUnwrap(NSScreen.main).visibleFrame
+        let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: screen.midX - 320, y: screen.midY - 240), size: view.frame.size),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        let location = point([0, 0, 0], in: view)
+        view.mouseMoved(with: try event(.mouseMoved, at: location))
+        XCTAssertEqual(channels(in: view), [.hoveredVertex])
+
+        let center = window.convertPoint(toScreen: view.convert(location, to: nil))
+        let cover = NSWindow(contentRect: NSRect(x: center.x - 20, y: center.y - 20, width: 40, height: 40),
+                             styleMask: [.borderless], backing: .buffered, defer: false)
+        cover.isReleasedWhenClosed = false
+        cover.orderFrontRegardless()
+        defer { cover.orderOut(nil) }
+        let covered = try await frontWindow(at: center, becomes: cover.windowNumber)
+        try XCTSkipUnless(covered, "Another application's window is in front of the test location.")
+        view.mouseMoved(with: try event(.mouseMoved, at: location))
+        XCTAssertEqual(channels(in: view), [], "A popover or panel over the viewport receives the pointer there.")
+        cover.orderOut(nil)
+        _ = try await frontWindow(at: center, becomes: window.windowNumber)
+        view.mouseMoved(with: try event(.mouseMoved, at: location))
+        XCTAssertEqual(channels(in: view), [.hoveredVertex])
+    }
+
+    /// The window server publishes window ordering asynchronously.
+    @MainActor
+    private func frontWindow(at point: NSPoint, becomes number: Int) async throws -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        while NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) != number, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        return NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == number
+    }
+
+    @MainActor
     func testWindowResignationAndDetachmentClearOnlyHover() async throws {
         let view = try makeView()
         let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)

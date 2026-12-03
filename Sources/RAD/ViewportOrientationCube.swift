@@ -387,6 +387,7 @@ final class ViewportOrientationCube: NSView {
 
     private func updateHover(with event: NSEvent) {
         guard press?.cancelled != true else { return }
+        guard window?.receivesPointer(at: event.locationInWindow) != false else { return setHover(nil) }
         setHover(hitTarget(at: convert(event.locationInWindow, from: nil)))
     }
 

@@ -1862,7 +1862,7 @@ final class CADSceneView: NSView {
         guard let window else { return true }
         guard let content = window.contentView,
               let hit = content.hitTest(convert(point, to: content.superview)) else { return false }
-        return hit === self || hit.isDescendant(of: self)
+        return (hit === self || hit.isDescendant(of: self)) && window.receivesPointer(at: convert(point, to: nil))
     }
 
     private func trackPointer(with event: NSEvent) {
