@@ -532,9 +532,12 @@ File metadata is visible only for those paths and their ancestors, and symbolic
 links cannot be created. The worker receives a small
 environment allowlist without ambient API keys; `RAD_SDF_LIBRARY` and the
 profile's `KERNEL` parameter carry the kernel's real path, since sandbox rules
-match literal real paths. Runtime paths are provided as profile parameters
-rather than embedded user paths. The sandbox fails closed if its tool or profile
-is unavailable.
+match literal real paths. `MallocLargeCache=0` returns the large blocks a worker
+frees to the system at once, at some cost in build time: macOS otherwise keeps
+them in the worker's memory footprint, where the arrays meshing frees on every
+pass about double it. Runtime paths are provided as profile parameters rather
+than embedded user paths. The sandbox fails closed if its tool or profile is
+unavailable.
 
 The native process runner enforces a 10-minute deadline and cancellation with
 a hard-kill fallback. It also stops a program whose build directory grows by

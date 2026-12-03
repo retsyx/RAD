@@ -42,7 +42,8 @@ class SandboxTests(unittest.TestCase):
         command += ["-f", str(ROOT / "Engine/script.sb"), str(interpreter), *map(str, arguments)]
         environment = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8", "LC_ALL": "C",
                        "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1", "RAD_MODEL_OUTPUT": str(output),
-                       "RAD_SDF_LIBRARY": str(kernel), "XDG_CACHE_HOME": str(output / ".cache"), "TMPDIR": str(output)}
+                       "RAD_SDF_LIBRARY": str(kernel), "XDG_CACHE_HOME": str(output / ".cache"), "TMPDIR": str(output),
+                       "MallocLargeCache": "0"}
         if interpreter != resolved:
             environment["__PYVENV_LAUNCHER__"] = str(runtime)
         return subprocess.run(command, cwd=output, env=environment, capture_output=True, text=True, timeout=180)

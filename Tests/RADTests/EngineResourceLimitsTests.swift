@@ -95,6 +95,23 @@ final class EngineResourceLimitsTests: XCTestCase {
             """)
     }
 
+    /// macOS keeps the large blocks a process frees in its footprint unless
+    /// told otherwise: 3.7 GB here, of which at most 248 MB is in use at once.
+    @MainActor
+    func testMemoryAProgramFreedDoesNotCountAgainstItsLimit() async throws {
+        try requireRuntime()
+        let engine = EngineService()
+        engine.resourceLimits.memoryBytes = 1_500 << 20
+        let spec = ModelSpec(title: "Churn", summary: "Frees what it allocates.", units: "mm", script: """
+            for step in range(24):
+                block = bytearray((64 + 8 * step) << 20)
+                del block
+            result = box(1)
+            """)
+        let preview = try await engine.buildPreview(spec, python: EngineService.defaultPython, threads: 1)
+        XCTAssertEqual(preview.solids, 1)
+    }
+
     @MainActor
     private func assertStopped(_ engine: EngineService, saying phrase: String, program: String,
                                file: StaticString = #filePath, line: UInt = #line) async throws {

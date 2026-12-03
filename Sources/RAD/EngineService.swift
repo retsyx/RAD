@@ -976,6 +976,9 @@ final class EngineService {
 
     /// An allowlist avoids passing ambient credentials or model-service keys
     /// to the worker. Runtime/cache locations are explicit and local.
+    /// `MallocLargeCache=0` returns freed large blocks to the system at once.
+    /// macOS otherwise keeps them in the worker's memory footprint, which the
+    /// engine's memory limit reads; meshing frees enough of them to double it.
     nonisolated static func workerEnvironment(folder: URL, launch: WorkerLaunch) throws -> [String: String] {
         let temporary = folder.appendingPathComponent("tmp")
         try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
@@ -984,7 +987,8 @@ final class EngineService {
             "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
             "PYTHONUNBUFFERED": "1", "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
             "XDG_CACHE_HOME": folder.appendingPathComponent(".cache").path,
-            "TMPDIR": temporary.path, "RAD_MODEL_OUTPUT": folder.path, "RAD_SDF_LIBRARY": launch.kernel.path
+            "TMPDIR": temporary.path, "RAD_MODEL_OUTPUT": folder.path, "RAD_SDF_LIBRARY": launch.kernel.path,
+            "MallocLargeCache": "0"
         ]
         if launch.interpreter != launch.actualRuntime { environment["__PYVENV_LAUNCHER__"] = launch.runtime.path }
         return environment
