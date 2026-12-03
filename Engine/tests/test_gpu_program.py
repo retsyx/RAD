@@ -247,6 +247,31 @@ class FieldProgramTests(unittest.TestCase):
         finally:
             program.close()
 
+    def test_bricks_repeating_one_tape_do_not_keep_a_copy_each(self):
+        # A gyroid cannot be pruned: every brick near its surface holds the
+        # same tape. Building 0.75 million of them once took 320 times the
+        # program's size in memory, a copy of the tape per brick.
+        script = f"""
+import json, math, resource, sys
+sys.path.insert(0, {str(ENGINE)!r})
+import radsdf, sdf_field
+from radsdf import *
+k = 2 * math.pi / 10.0
+g = sin(k*x)*cos(k*y) + sin(k*y)*cos(k*z) + sin(k*z)*cos(k*x)
+graph = radsdf.Graph([intersection(box(40), implicit(abs(g) - 0.35, bounds=((-20, -20, -20), (20, 20, 20))))])
+before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+program = sdf_field.FieldProgram(graph, graph.roots, 8 * 0.8, 0.1 * 0.8, threads=2, min_brick_size=0.5 * 0.8)
+print(json.dumps({{"growth": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before,
+                  "bytes": 4 * len(program.words), "part": program.parts[0]}}))
+"""
+        run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=300)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        report = json.loads(run.stdout)
+        self.assertEqual(report["part"]["status"], "field")
+        self.assertGreater(report["part"]["bandBricks"], 500_000)
+        self.assertLess(report["part"]["tapes"], 16)
+        self.assertLess(report["growth"], 80 * report["bytes"])
+
     def test_invalid_arguments(self):
         for options in ({"brick_size": 0, "margin": 0}, {"brick_size": 1, "margin": -1},
                         {"brick_size": math.inf, "margin": 0}):

@@ -2066,21 +2066,44 @@ void build_part(rsdf_gpu_program &program, const Compiler &compiler, uint32_t ro
         // down to the minimum size). Cells are local to a brick until the
         // bricks are assembled in order.
         struct Local {
-            Tape tape;
-            std::shared_ptr<Job> pruned;  // the tape's pruned tree, while its octants are tried
+            double value = 0;     // far: signed bound; band: Lipschitz bound
+            uint64_t hash = 0;    // a leaf's tape and bound, for the part's distinct tapes
             uint32_t count = 0;   // encoded instructions
             int32_t first = -1;   // octant cells (local index), when refined
+            int32_t tape = -1;    // a leaf's tape among its brick's distinct tapes
+            int16_t level = 0;
             bool far = false;
-            double value = 0;     // far: signed bound; band: Lipschitz bound
-            int level = 0;
-            uint64_t hash = 0;    // a tape's tape_hash (computed on the brick's thread)
+        };
+        // A compiled brick. Its leaves share its distinct tapes: a field that
+        // cannot be pruned repeats one tape in every octant, so a tape per
+        // leaf would cost thousands of times the program's size.
+        struct Brick {
+            std::vector<Local> cells;
+            std::vector<Tape> tapes;
+            std::unordered_multimap<uint64_t, uint32_t> index;  // content hash -> tape
+            std::string failure;
+        };
+        const auto keep = [](Brick &brick, size_t at, Tape &tape) {
+            const uint64_t content = tape_hash(tape, 0);
+            uint32_t found = UINT32_MAX;
+            const auto range = brick.index.equal_range(content);
+            for (auto it = range.first; it != range.second && found == UINT32_MAX; ++it)
+                if (same_tape(brick.tapes[it->second], tape)) found = it->second;
+            if (found == UINT32_MAX) {
+                found = static_cast<uint32_t>(brick.tapes.size());
+                brick.index.emplace(content, found);
+                brick.tapes.push_back(std::move(tape));
+            }
+            Local &local = brick.cells[at];
+            local.tape = static_cast<int32_t>(found);
+            local.hash = mix(content, bits64(local.value));
         };
         constexpr double kRefineGain = 0.9;
-        std::vector<std::vector<Local>> locals(band.size());
-        std::vector<std::string> failures(band.size());
-        const std::function<void(std::vector<Local> &, size_t, const Item &)> expand =
-            [&](std::vector<Local> &out, size_t at, const Item &item) {
-                if (out[at].count <= refine || item.level >= levels) return;
+        // Refines the cell `at` (its tape and pruned tree given) or keeps its tape.
+        const std::function<void(Brick &, size_t, const Item &, Tape &, const Job &)> expand =
+            [&](Brick &brick, size_t at, const Item &item, Tape &tape, const Job &pruned) {
+                const uint32_t count = brick.cells[at].count;
+                if (count <= refine || item.level >= levels) return keep(brick, at, tape);
                 Item children[8];
                 double x[8], y[8], z[8], centre_values[8];
                 for (uint32_t octant = 0; octant < 8; ++octant) {
@@ -2097,9 +2120,11 @@ void build_part(rsdf_gpu_program &program, const Compiler &compiler, uint32_t ro
                 // inside the brick), and much shorter than the root's graph.
                 for (uint32_t octant = 0; octant < 8; ++octant) {
                     const double centre[3] = {x[octant], y[octant], z[octant]};
-                    centre_values[octant] = run_tape(g, out[at].tape, centre);
+                    centre_values[octant] = run_tape(g, tape, centre);
                 }
                 Local made[8];
+                Tape tapes[8];
+                Job jobs[8];
                 double total = 0;
                 for (uint32_t octant = 0; octant < 8; ++octant) {
                     Region region;
@@ -2107,7 +2132,7 @@ void build_part(rsdf_gpu_program &program, const Compiler &compiler, uint32_t ro
                     region_of(children[octant], region, scale);
                     compiler.bounds(root, region, centre_values[octant], lb, ub, lipschitz);
                     const double slack = kSlack * (std::fabs(lb) + std::fabs(ub) + scale);
-                    made[octant].level = children[octant].level;
+                    made[octant].level = static_cast<int16_t>(children[octant].level);
                     if (lb > slack || ub < -slack) {
                         double bound = lb > slack ? lb / lipschitz : ub / lipschitz;
                         if (lb > slack) bound = std::fmax(bound, region_distance(region, node));
@@ -2119,48 +2144,41 @@ void build_part(rsdf_gpu_program &program, const Compiler &compiler, uint32_t ro
                     made[octant].value = lipschitz;
                     try {
                         // Octants prune their brick's pruned tree further.
-                        made[octant].pruned = std::make_shared<Job>(compiler.prune(root, region, scale, out[at].pruned.get()));
-                        made[octant].tape = compiler.emit(*made[octant].pruned);
+                        jobs[octant] = compiler.prune(root, region, scale, &pruned);
+                        tapes[octant] = compiler.emit(jobs[octant]);
                     } catch (const Limit &) {
-                        return;  // the octant is no better: keep this brick's tape
+                        return keep(brick, at, tape);  // the octant is no better: keep this brick's tape
                     }
-                    made[octant].count = instruction_count(made[octant].tape);
+                    made[octant].count = instruction_count(tapes[octant]);
                     total += made[octant].count;
                 }
                 // Very long tapes always split: their gain may show a level deeper.
-                if (total / 8 > kRefineGain * out[at].count && out[at].count <= 4 * refine) return;
-                const size_t first = out.size();
-                out[at].first = static_cast<int32_t>(first);
-                out[at].tape = Tape();
-                out[at].pruned.reset();
-                for (Local &local : made) out.push_back(std::move(local));
-                for (uint32_t octant = 0; octant < 8; ++octant) {
-                    if (!out[first + octant].far) expand(out, first + octant, children[octant]);
-                    out[first + octant].pruned.reset();
-                }
+                if (total / 8 > kRefineGain * count && count <= 4 * refine) return keep(brick, at, tape);
+                const size_t first = brick.cells.size();
+                brick.cells[at].first = static_cast<int32_t>(first);
+                tape = Tape();
+                brick.cells.insert(brick.cells.end(), made, made + 8);
+                for (uint32_t octant = 0; octant < 8; ++octant)
+                    if (!made[octant].far) expand(brick, first + octant, children[octant], tapes[octant], jobs[octant]);
             };
-        parallel_deep(band.size(), threads, [&](size_t index) {
+        const auto compile = [&](const Item &item, Brick &brick) {
             Region region;
             double scale;
-            region_of(band[index], region, scale);
-            std::vector<Local> &out = locals[index];
-            out.emplace_back();
-            out[0].value = ref.cell_value[band[index].cell];
+            region_of(item, region, scale);
+            brick.cells.emplace_back();
+            brick.cells[0].value = ref.cell_value[item.cell];
+            Job pruned;
+            Tape tape;
             try {
-                out[0].pruned = std::make_shared<Job>(compiler.prune(root, region, scale));
-                out[0].tape = compiler.emit(*out[0].pruned);
+                pruned = compiler.prune(root, region, scale);
+                tape = compiler.emit(pruned);
             } catch (const Limit &limit) {
-                failures[index] = limit.what();
+                brick.failure = limit.what();
                 return;
             }
-            out[0].count = instruction_count(out[0].tape);
-            expand(out, 0, band[index]);
-            out[0].pruned.reset();
-            for (Local &local : out)
-                if (!local.far && local.first < 0) local.hash = tape_hash(local.tape, local.value);
-        });
-        for (size_t index = 0; index < band.size(); ++index)
-            if (!failures[index].empty()) throw Limit(failures[index]);
+            brick.cells[0].count = instruction_count(tape);
+            expand(brick, 0, item, tape, pruned);
+        };
         // Assemble: octant blocks get global cells in brick order, then
         // distinct tapes in cell order.
         std::vector<uint32_t> tape_words;                        // distinct tapes, relative offsets
@@ -2173,12 +2191,12 @@ void build_part(rsdf_gpu_program &program, const Compiler &compiler, uint32_t ro
         uint32_t max_instructions = 0, values = 0, points = 0, depth = 0;
         uint64_t instructions = 0, band_cells = 0;
         std::vector<uint8_t> uses_mesh(g.meshes.size(), 0), uses_polygon(g.polygons.size(), 0);
-        for (size_t index = 0; index < band.size(); ++index) {
-            std::vector<Local> &out = locals[index];
+        const auto assemble = [&](const Item &item, const Brick &brick) {
+            const std::vector<Local> &out = brick.cells;
             std::vector<uint32_t> global(out.size());
-            global[0] = band[index].cell;
+            global[0] = item.cell;
             for (size_t at = 0; at < out.size(); ++at) {
-                Local &local = out[at];
+                const Local &local = out[at];
                 const uint32_t cell = global[at];
                 if (local.first >= 0) {
                     const uint32_t first = static_cast<uint32_t>(ref.cell_tape.size());
@@ -2193,12 +2211,12 @@ void build_part(rsdf_gpu_program &program, const Compiler &compiler, uint32_t ro
                 }
                 ref.cell_value[cell] = local.value;
                 if (local.far) continue;
-                const uint32_t count = instruction_count(local.tape);
+                const Tape &leaf = brick.tapes[local.tape];
                 uint32_t found = UINT32_MAX;
                 const auto range = distinct.equal_range(local.hash);
                 for (auto it = range.first; it != range.second && found == UINT32_MAX; ++it)
                     if (distinct_lipschitz[it->second] == local.value &&
-                        same_tape(program.tapes[tapes_before + it->second], local.tape))
+                        same_tape(program.tapes[tapes_before + it->second], leaf))
                         found = it->second;
                 if (found == UINT32_MAX) {
                     found = static_cast<uint32_t>(distinct_offsets.size());
@@ -2207,27 +2225,38 @@ void build_part(rsdf_gpu_program &program, const Compiler &compiler, uint32_t ro
                     distinct_lipschitz.push_back(local.value);
                     // A header record (the cell's Lipschitz bound), then the tape.
                     encoded.assign({bits_of(float_up(local.value)), 0, 0, 0});
-                    encode_tape(local.tape, encoded, pool);
+                    encode_tape(leaf, encoded, pool);
                     tape_words.insert(tape_words.end(), encoded.begin(), encoded.end());
-                    for (const Ins &ins : local.tape.code) {
+                    for (const Ins &ins : leaf.code) {
                         if (ins.op == G_MESH) uses_mesh[ins.aux] = 1;
                         if (ins.op == G_POLYGON) uses_polygon[ins.aux] = 1;
                     }
-                    program.tapes.push_back(std::move(local.tape));
+                    program.tapes.push_back(leaf);
                     if (tape_words.size() > max_words) throw Limit("the program exceeds its size limit");
                 }
                 const Tape &tape = program.tapes[tapes_before + found];
                 cell_offsets[cell] = distinct_offsets[found];
                 ref.cell_tape[cell] = static_cast<int32_t>(tapes_before + found);
                 ++band_cells;
-                instructions += count;
-                max_instructions = std::max(max_instructions, count);
+                instructions += local.count;
+                max_instructions = std::max(max_instructions, local.count);
                 values = std::max(values, tape.values);
                 points = std::max(points, tape.points);
                 depth = std::max<uint32_t>(depth, static_cast<uint32_t>(local.level));
             }
-            out.clear();
-            out.shrink_to_fit();
+        };
+        // Bricks are compiled a window at a time and assembled before the
+        // next window, so compiled bricks never accumulate and a part over
+        // the size limit stops at the window that exceeds it. The window is
+        // fixed: the outcome does not depend on the thread count.
+        constexpr size_t kWindow = 1024;
+        for (size_t first = 0; first < band.size(); first += kWindow) {
+            const size_t count = std::min(kWindow, band.size() - first);
+            std::vector<Brick> bricks(count);
+            parallel_deep(count, threads, [&](size_t offset) { compile(band[first + offset], bricks[offset]); });
+            for (const Brick &brick : bricks)
+                if (!brick.failure.empty()) throw Limit(brick.failure);
+            for (size_t offset = 0; offset < count; ++offset) assemble(band[first + offset], bricks[offset]);
         }
         // Grid cells (the top grid padded to whole blocks of 8 words, then
         // octant blocks, 8-word aligned), the tapes (16-byte aligned
