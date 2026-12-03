@@ -14,6 +14,8 @@ struct PartColorPicker: View {
     @State private var customColor: Color
     @State private var opacity: Double
     @State private var opacityChanged = false
+    @State private var opacityText: String
+    @FocusState private var opacityFieldFocused: Bool
 
     init(selection: PartColorSelection, recentColors: [PartColor], onPreview: @escaping (PartColorChoice) -> Void,
          onApply: @escaping (PartColorChoice) -> Void, onCancel: @escaping () -> Void) {
@@ -25,6 +27,7 @@ struct PartColorPicker: View {
         _hue = State(initialValue: selection.hue)
         _customColor = State(initialValue: (selection.hue ?? PartColorState.defaultFinish).swatchColor)
         _opacity = State(initialValue: selection.opacity ?? 1)
+        _opacityText = State(initialValue: selection.opacity.map(Self.percentText) ?? "")
     }
 
     var body: some View {
@@ -53,15 +56,27 @@ struct PartColorPicker: View {
                 Slider(value: Binding(get: { opacity }, set: {
                     opacity = ($0 * 100).rounded() / 100
                     opacityChanged = true
+                    opacityText = Self.percentText(opacity)
                 }), in: 0...1)
                 .controlSize(.small)
                 .accessibilityLabel("Opacity")
                 .accessibilityValue(opacityLabel)
-                Text(opacityLabel)
+                // Typing previews at once, so Return applies what is shown.
+                TextField("Mixed", text: $opacityText)
                     .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 40, alignment: .trailing)
-                    .accessibilityHidden(true)
+                    .multilineTextAlignment(.trailing)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .frame(width: 48)
+                    .focused($opacityFieldFocused)
+                    .accessibilityLabel("Opacity")
+                    .onChange(of: opacityText) { _, text in
+                        guard let value = Self.opacity(fromPercent: text) else { return }
+                        opacity = value
+                        opacityChanged = true
+                    }
+                    .onSubmit(showOpacity)
+                    .onChange(of: opacityFieldFocused) { _, focused in if !focused { showOpacity() } }
             }
             HStack(spacing: 8) {
                 Button("Default Color") { choose(PartColorState.defaultFinish) }
@@ -92,7 +107,22 @@ struct PartColorPicker: View {
     }
 
     private var opacityLabel: String {
-        opacityChanged || selection.opacity != nil ? "\(Int((opacity * 100).rounded()))%" : "Mixed"
+        opacityChanged || selection.opacity != nil ? Self.percentText(opacity) : "Mixed"
+    }
+
+    /// Replaces unreadable or out-of-range typing with the current opacity.
+    private func showOpacity() {
+        opacityText = opacityChanged || selection.opacity != nil ? Self.percentText(opacity) : ""
+    }
+
+    static func percentText(_ opacity: Double) -> String { "\(Int((opacity * 100).rounded()))%" }
+
+    /// A typed whole percentage, with or without its sign, clamped to 0–100%.
+    static func opacity(fromPercent text: String) -> Double? {
+        var number = text.trimmingCharacters(in: .whitespaces)
+        if number.hasSuffix("%") { number.removeLast() }
+        guard let percent = Double(number.trimmingCharacters(in: .whitespaces)), percent.isFinite else { return nil }
+        return min(100, max(0, percent.rounded())) / 100
     }
 
     private func swatches(_ colors: [PartColor]) -> some View {
@@ -184,6 +214,8 @@ struct PersistentPopoverAnchor<Content: View>: NSViewRepresentable {
                 guard let self, self.popover === popover else { return }
                 guard let anchor, anchor.window != nil else { return self.close(notifying: true) }
                 popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: edge)
+                // A text field is edited only once clicked, not on opening.
+                host.view.window?.makeFirstResponder(nil)
             }
         }
 
