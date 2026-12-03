@@ -1,0 +1,6 @@
+{
+  "title": "Hinged arm",
+  "summary": "A rotating arm on a fixed base with a 240° hinge travel.",
+  "units": "mm",
+  "script": "base = box((42, 32, 6), center=(0, 0, 3)) | cylinder(4, 16, center=(0, 0, 8))\narm = box((50, 12, 5), center=(20, 0, 10)) - cylinder(4.2, 18, center=(0, 0, 9))\n\nresult = Assembly(\"Hinged arm\")\nresult.add(base, id=\"base\", name=\"Base\")\nresult.add(arm, id=\"arm\", name=\"Arm\", color=(0.18, 0.42, 0.75))\n\nmotion = Motion()\nmotion.ground(\"base\")\nmotion.connector(\"base-pivot\", \"base\", (0, 0, 10))\nmotion.connector(\"arm-pivot\", \"arm\", (0, 0, 10))\nmotion.revolute(\"hinge\", \"base-pivot\", \"arm-pivot\", name=\"Arm angle\", limits=(-120, 120))\nresult.motion = motion\n"
+}

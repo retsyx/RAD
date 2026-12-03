@@ -1,0 +1,6 @@
+{
+  "title": "Lofted shell assembly",
+  "summary": "A hollow elliptical loft with a 1.5 mm floor, plus a separate 5 mm cube. Dimensions are millimeters.",
+  "units": "mm",
+  "script": "# Elliptical sections blend linearly between the bottom and top profiles.\nouter = ellipse((20, 12)).loft_to(ellipse((16, 10)), 8)\n# A second loft cuts the cavity and leaves a 1.5 mm floor.\ncavity = ellipse((17.75, 10.125)).loft_to(ellipse((14, 8.25)), 7.5).translate((0, 0, 1.5))\nbody = outer - cavity\n\nresult = Assembly()\nresult.add(body, name=\"Lofted shell\")\nresult.add(box(5, center=(37.5, 2.5, 2.5)), name=\"Cube\")\n"
+}

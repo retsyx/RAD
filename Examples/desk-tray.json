@@ -1,0 +1,6 @@
+{
+  "title": "Desk tray",
+  "summary": "A 100 × 70 × 16 mm open tray with 2.5 mm walls and a rounded rectangular footprint.",
+  "units": "mm",
+  "script": "# Rounded vertical corners come from the 2D profile; the cavity is the\n# footprint offset inward by the 2.5 mm wall, leaving a 2.5 mm floor.\nouter = rect((100, 70), radius=6).extrude(16)\ncavity = rect((95, 65), radius=3.5).extrude_between(2.5, 17)\nresult = outer - cavity\n"
+}

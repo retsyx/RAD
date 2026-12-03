@@ -1,0 +1,6 @@
+{
+  "title": "Flanged hub",
+  "summary": "A 60 mm flange with a 24 mm hub, 12 mm center bore, and four 6 mm bolt holes on a 40 mm pitch circle.",
+  "units": "mm",
+  "script": "flange = cylinder(30, 8, center=(0, 0, 4))\nhub = cylinder(12, 24, center=(0, 0, 12))\nbore = cylinder(6, 26, center=(0, 0, 12))\nbolt_holes = cylinder(3, 10, center=(20, 0, 4)).polar_array(4)\nresult = difference(flange | hub, bore, bolt_holes)\n"
+}

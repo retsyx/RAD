@@ -1,0 +1,6 @@
+{
+  "title": "Mounting bracket",
+  "summary": "An 80 × 50 mm angle bracket with a 6 mm wall, rounded vertical corners, and four 6.5 mm clearance holes. All dimensions are in millimeters.",
+  "units": "mm",
+  "script": "# Rounded vertical corners come from the 2D footprints.\nbase = rect((80, 50), radius=1).extrude(6)\nwall = rect((80, 6), center=(0, 22), radius=1).extrude_between(6, 50)\nholes = [cylinder(3.25, 8, center=(x, -6, 3)) for x in (-25, 25)]\nholes += [cylinder(3.25, 10, center=(x, 23, 30), axis=(0, 1, 0)) for x in (-25, 25)]\nresult = difference(base | wall, *holes)\n"
+}
