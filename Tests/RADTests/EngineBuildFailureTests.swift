@@ -7,7 +7,7 @@ final class EngineBuildFailureTests: XCTestCase {
         XCTAssertTrue(reworded.isRepairable, "A reported design failure stays repairable whatever its message says.")
         XCTAssertEqual(EngineFailureDiagnostic.repairText(for: reworded), "Fillet failed")
         let formerlyRepairable = "The CAD engine could not build this design.\n\nRAD CAD engine: Fillet failed"
-        for kind in [EngineBuildFailure.Kind.runtime, .sandbox, .timeout, .engine] {
+        for kind in [EngineBuildFailure.Kind.runtime, .sandbox, .timeout, .resources, .engine] {
             XCTAssertFalse(EngineBuildFailure(kind: kind, message: formerlyRepairable, report: "Fillet failed").isRepairable,
                            "\(kind) failures are never repaired, even with a design failure's wording.")
         }
