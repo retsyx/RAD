@@ -30,6 +30,8 @@ final class ExactFacesScenarioTests: XCTestCase {
             var debug: Int?
             var selected: [Int]?
             var hidden: [Int]?
+            /// Part colors by solid index; alpha below 1 makes a part partially opaque.
+            var colors: [String: PartColor]?
             /// GPU frames to time (median reported); 0 renders once.
             var timing: Int?
             /// Sliced captures to time (GPU busy, the union of their command
@@ -74,6 +76,9 @@ final class ExactFacesScenarioTests: XCTestCase {
                            grid: false, command: nil, selectedSolids: Set(render.selected ?? []),
                            hiddenSolids: Set(render.hidden ?? []),
                            projection: ViewportProjectionMode(rawValue: render.projection ?? "perspective") ?? .perspective,
+                           solidColors: Dictionary(uniqueKeysWithValues: (render.colors ?? [:]).compactMap { key, color in
+                               Int(key).map { ($0, color) }
+                           }),
                            solidTransforms: preview.assemblyPose?.solidTransforms ?? [:])
             _ = try await surface.waitForCaptureResources(until: .now + .seconds(120))
             var camera = CADAgentCamera()

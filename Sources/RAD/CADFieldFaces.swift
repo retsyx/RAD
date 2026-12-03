@@ -1150,14 +1150,20 @@ struct CADFieldTestedLayerOut {
     uint mask [[sample_mask]];
 };
 
-// A layer crossing's depth for testing against stored opaque depth, offset
-// like stored depth. A back face's exiting crossing lies nearer than its
-// proxy fragment, so these fragments write any depth.
+// A layer crossing's depth for testing against stored opaque depth, taken
+// one footprint nearer the eye. Stored depth lies behind its crossing by
+// half a pixel's depth change across its own proxy, and the crossing of a
+// face shared with an opaque part (a lens flush with its bezel) differs
+// from that part's by the two proxies' slopes and the march tolerance:
+// the shared face consistently draws over the opaque one, while crossings
+// clearly behind it stay hidden. A back face's exiting crossing lies
+// nearer than its proxy fragment, so these fragments write any depth.
 static float cad_field_layer_depth(thread const CADFieldResult &r, bool front, constant CADFieldInstance &instance,
-                                   constant CADFieldUniforms &u, float rasterized, float halfPixel) {
-    const float4 clip = u.viewProjection * (instance.worldFromPart * float4(r.position, 1.0f));
-    const float d = clip.z / clip.w;
-    return (front ? min(d, rasterized) : d) - halfPixel;
+                                   constant CADFieldUniforms &u) {
+    // Back faces march their exiting crossing toward the eye.
+    const float3 nearer = r.position + r.direction * (front ? -r.footprint : r.footprint);
+    const float4 clip = u.viewProjection * (instance.worldFromPart * float4(nearer, 1.0f));
+    return clip.z / clip.w;
 }
 
 // Partially opaque parts of shaded and edge displays: each crossing as in
@@ -1168,11 +1174,10 @@ fragment CADFieldTestedLayerOut cad_field_accumulate_tested(CADFieldVarying in [
                                                             device const uint *w [[buffer(3)]]) {
     bool traced;
     const CADFieldResult r = cad_field_surface(in, u, instance, w, front ? 1.0f : -1.0f, true, traced);
-    const float halfPixel = 0.5f * (fabs(dfdx(in.position.z)) + fabs(dfdy(in.position.z)));
     if (r.mask == 0 || r.shaded == CAD_FIELD_NONE) discard_fragment();
     CADFieldTestedLayerOut out;
     out.color = float4(cad_field_color(r, front, instance, u, traced), 1.0f) * (u.projection.z * instance.albedo.w);
-    out.depth = cad_field_layer_depth(r, front, instance, u, in.position.z, halfPixel);
+    out.depth = cad_field_layer_depth(r, front, instance, u);
     out.mask = r.mask;
     return out;
 }
@@ -1183,11 +1188,10 @@ fragment CADFieldTestedLayerOut cad_field_revealage_tested(CADFieldVarying in [[
                                                            device const uint *w [[buffer(3)]]) {
     bool traced;
     const CADFieldResult r = cad_field_surface(in, u, instance, w, front ? 1.0f : -1.0f, true, traced);
-    const float halfPixel = 0.5f * (fabs(dfdx(in.position.z)) + fabs(dfdy(in.position.z)));
     if (r.mask == 0 || r.shaded == CAD_FIELD_NONE) discard_fragment();
     CADFieldTestedLayerOut out;
     out.color = float4(1.0f - u.projection.z * instance.albedo.w);
-    out.depth = cad_field_layer_depth(r, front, instance, u, in.position.z, halfPixel);
+    out.depth = cad_field_layer_depth(r, front, instance, u);
     out.mask = r.mask;
     return out;
 }

@@ -211,6 +211,8 @@ final class CADSceneView: NSView {
     /// Omitted solids are also left out of the framed bounds.
     private var omittedSolids = Set<Int>()
     private var solidColors: [Int: PartColor] = [:]
+    /// How far opaque depth copies sit behind their surfaces in partial opacity passes.
+    private var depthRecess: Float = 0.01
     private var ownedEdgeSolids = Set<Int>()
     private var hasOwnedEdges = false
     private struct RightMouseGesture {
@@ -749,6 +751,7 @@ final class CADSceneView: NSView {
         }
         solidBounds = prepared.solidBounds
         originalMeshBounds = mesh.bounds
+        depthRecess = CADTranslucency.depthRecess(mesh)
         installEdges(prepared)
         edgeNode.renderingOrder = 1
         meshBounds = mesh.bounds
@@ -828,17 +831,21 @@ final class CADSceneView: NSView {
     /// (`exact` solids' copies only in mesh frames). Shaded and edge displays
     /// use a partially opaque solid's copies with its color alpha, depth
     /// tested against opaque solids, whose depth-only copies then draw first
-    /// in each of those passes.
+    /// in each of those passes, `recess` behind their surfaces.
     private static func styleCopies(of node: SCNNode, exact: Bool, translucent: Bool, partial: Bool, layered: Bool,
-                                    opacity: Float) {
+                                    opacity: Float, recess: Float) {
         for copy in node.childNodes {
             switch copy.name {
             case visibilityCopyName:
                 let shown = translucent || layered
                 if copy.isHidden == shown { copy.isHidden = !shown }
+                let opaqueDepth = layered && !partial
                 copy.categoryBitMask = !layered ? (exact ? CADViewportCategory.meshVisibility : CADViewportCategory.visibility)
                     : partial ? CADViewportCategory.partialVisibility : CADViewportCategory.opaqueVisibility
-                copy.renderingOrder = layered && !partial ? CADTranslucency.opaqueDepthRenderingOrder : 0
+                copy.renderingOrder = opaqueDepth ? CADTranslucency.opaqueDepthRenderingOrder : 0
+                if let material = copy.geometry?.firstMaterial {
+                    CADTranslucency.recess(material, by: opaqueDepth ? recess : nil)
+                }
             case revealageCopyName:
                 let shown = translucent || partial
                 if copy.isHidden == shown { copy.isHidden = !shown }
@@ -1285,7 +1292,7 @@ final class CADSceneView: NSView {
                 Self.configureFaceMaterial(material, translucent: translucent || partial, opacity: opacity, readsDepth: partial)
             }
             Self.styleCopies(of: node, exact: exact, translucent: translucent, partial: partial, layered: layered,
-                             opacity: opacity)
+                             opacity: opacity, recess: depthRecess)
             tint(node.geometry?.firstMaterial, solid: solid, highlight: highlight)
         }
         return true
