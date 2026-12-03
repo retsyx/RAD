@@ -539,11 +539,12 @@ is unavailable.
 The native process runner enforces a 10-minute deadline and cancellation with
 a hard-kill fallback. It also stops a program whose build directory grows by
 more than 8 GB or 10,000 entries beyond what the app staged there, or whose
-memory footprint exceeds the Mac's physical memory. Python model files, including stderr logs, have a hard
-512 MB (512,000,000-byte) per-file limit, which 3MF exports and native graphs
-share. On completion the app accepts only bounded regular output files, rejects
-symbolic links and hardlinks, verifies the private `model.rsdf` path and header,
-and reads only a bounded diagnostic tail on failure.
+memory footprint exceeds three quarters of the Mac's physical memory. Python
+model files, including stderr logs, have a hard 512 MB (512,000,000-byte)
+per-file limit, which 3MF exports and native graphs share. On completion the
+app accepts only bounded regular output files, rejects symbolic links and
+hardlinks, verifies the private `model.rsdf` path and header, and reads only a
+bounded diagnostic tail on failure.
 
 FeatureScript and OpenSCAD are not executed by this worker. Importing such a
 design is a translation into a radsdf program, with the original source retained

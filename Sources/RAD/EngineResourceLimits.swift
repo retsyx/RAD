@@ -12,8 +12,10 @@ struct EngineResourceLimits: Sendable, Equatable {
     /// Its process's physical memory footprint.
     var memoryBytes: UInt64
 
+    /// Memory stops at three quarters of the Mac's, leaving the rest of the
+    /// system room to respond before a runaway program is stopped.
     static let standard = EngineResourceLimits(outputBytes: 8_000_000_000, outputEntries: 10_000,
-                                               memoryBytes: ProcessInfo.processInfo.physicalMemory)
+                                               memoryBytes: ProcessInfo.processInfo.physicalMemory / 4 * 3)
 
     /// The physical memory footprint of process `pid`, if it is still running.
     static func memoryFootprint(of pid: pid_t) -> UInt64? {
