@@ -19,12 +19,25 @@ final class EngineBuildArtifacts: @unchecked Sendable {
         cleanupQueue.async { _ = removeAbandoned(in: root) }
     }()
 
-    private init(folder: URL, lease: FileHandle) {
+    /// The folder this one was made inside, kept until this one is released.
+    private let parent: EngineBuildArtifacts?
+
+    private init(folder: URL, lease: FileHandle, parent: EngineBuildArtifacts?) {
         self.folder = folder
         self.lease = lease
+        self.parent = parent
     }
 
     static func create(in root: URL, token: UUID) throws -> EngineBuildArtifacts {
+        try create(in: root, token: token, parent: nil)
+    }
+
+    /// A folder inside `parent`'s, which stays until this one is released.
+    static func create(inside parent: EngineBuildArtifacts, token: UUID) throws -> EngineBuildArtifacts {
+        try create(in: parent.folder, token: token, parent: parent)
+    }
+
+    private static func create(in root: URL, token: UUID, parent: EngineBuildArtifacts?) throws -> EngineBuildArtifacts {
         _ = initialCleanup
         let scratch = root.appendingPathComponent("RAD-build-\(token.uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
@@ -46,7 +59,7 @@ final class EngineBuildArtifacts: @unchecked Sendable {
             throw error
         }
         succeeded = true
-        return EngineBuildArtifacts(folder: folder, lease: lease)
+        return EngineBuildArtifacts(folder: folder, lease: lease, parent: parent)
     }
 
     /// stdin carries an otherwise unused duplicate of the lease into the

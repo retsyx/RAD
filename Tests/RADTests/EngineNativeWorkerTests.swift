@@ -47,29 +47,56 @@ final class EngineNativeWorkerTests: XCTestCase {
         try requireRuntime()
         let python = try await CADRuntimeManager.resolvePython(EngineService.defaultPython)
         let worker = CADNativeWorker(temporaryDirectory: try folder(), idleTimeout: .milliseconds(300))
-        func runtimeRequest() throws -> URL {
-            let request = try folder()
-            try Data(#"{"operation":"runtime"}"#.utf8).write(to: request.appendingPathComponent("request.json"))
+        func runtimeRequest() async throws -> EngineBuildArtifacts {
+            let request = try await worker.requestFolder()
+            try Data(#"{"operation":"runtime"}"#.utf8).write(to: request.folder.appendingPathComponent("request.json"))
             return request
         }
-        let first = try runtimeRequest()
-        let reply = try await worker.perform(folder: first, threads: 1, python: python)
+        let first = try await runtimeRequest()
+        let reply = try await worker.perform(folder: first.folder, threads: 1, python: python)
         XCTAssertEqual(reply.status, "complete")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: first.appendingPathComponent("result.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: first.folder.appendingPathComponent("result.json").path))
         var running = await worker.isRunning
         XCTAssertTrue(running)
 
-        let canceled = Task { try await worker.perform(folder: try runtimeRequest(), threads: 1, python: python) }
+        let abandoned = try await runtimeRequest()
+        let canceled = Task { try await worker.perform(folder: abandoned.folder, threads: 1, python: python) }
         canceled.cancel()
         do { _ = try await canceled.value; XCTFail("A canceled request must not report a result.") }
         catch { XCTAssertTrue(error is CancellationError) }
-        let next = try await worker.perform(folder: try runtimeRequest(), threads: 1, python: python)
+        let second = try await runtimeRequest()
+        let next = try await worker.perform(folder: second.folder, threads: 1, python: python)
         XCTAssertEqual(next.status, "complete", "A canceled request releases the worker for the next one.")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.folder.appendingPathComponent("result.json").path))
+        withExtendedLifetime(abandoned) {}
 
         try await Task.sleep(for: .seconds(1.5))
         running = await worker.isRunning
         XCTAssertFalse(running, "An idle worker exits.")
         let launches = await worker.launches
         XCTAssertEqual(launches, 1)
+    }
+
+    /// Design programs write the solids this worker reads, so it runs in their
+    /// sandbox: a request outside its own scratch root cannot be read, and
+    /// nothing is written there.
+    func testWorkerCanReachOnlyItsOwnScratchRoot() async throws {
+        try requireRuntime()
+        let python = try await CADRuntimeManager.resolvePython(EngineService.defaultPython)
+        let worker = CADNativeWorker(temporaryDirectory: try folder())
+        let request = Data(#"{"operation":"runtime"}"#.utf8)
+        let inside = try await worker.requestFolder()
+        try request.write(to: inside.folder.appendingPathComponent("request.json"))
+        let reply = try await worker.perform(folder: inside.folder, threads: 1, python: python)
+        XCTAssertEqual(reply.status, "complete", reply.message ?? "")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inside.folder.appendingPathComponent("result.json").path))
+
+        let outside = try EngineArtifact.canonicalDirectory(try folder())
+        try request.write(to: outside.appendingPathComponent("request.json"))
+        let denied = try await worker.perform(folder: outside, threads: 1, python: python)
+        XCTAssertEqual(denied.status, "error")
+        XCTAssertTrue(denied.message?.contains("Operation not permitted") == true, denied.message ?? "")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outside.path), ["request.json"])
+        await worker.stop()
     }
 }

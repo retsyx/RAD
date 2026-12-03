@@ -249,8 +249,10 @@ def verify_installed_payload(app, work, production):
     private.write_text("private release verification fixture")
     program = f"""
 from pathlib import Path
-import socket, subprocess, errno
+import os, socket, subprocess, errno
 for action in [lambda: Path({str(private)!r}).read_text(),
+               lambda: os.stat({str(private)!r}),
+               lambda: os.symlink({str(private)!r}, 'link'),
                lambda: Path({str(work / 'forbidden.txt')!r}).write_text('forbidden'),
                lambda: subprocess.run(['/bin/echo','forbidden'], check=True)]:
     try: action()

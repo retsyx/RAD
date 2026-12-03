@@ -349,9 +349,11 @@ probe requests go to one long-lived `worker.py --serve` process per app engine.
 It reads one JSON line per request (`{id, request, output, threads}`) on stdin
 and answers `{id, status, message?}` on stdout; results and any `error.json`
 stay in the request's output folder. The serving worker never runs design
-programs, which always run in their own sandboxed process. The app stops it
-after two idle minutes, and when a canceled request is still running two
-seconds later.
+programs, which always run in their own sandboxed process. Because the graphs
+it reads were written by those programs, it runs under the same sandbox
+profile with `OUTPUT` set to its own scratch root, which holds its scratch
+folder and a folder per request. The app stops it after two idle minutes, and
+when a canceled request is still running two seconds later.
 
 Each request stages an APFS clone of a build's `model.rsdf` as `source.rsdf`
 and carries `artifact: "source.rsdf"`, `artifactIdentity` (the build's own
@@ -521,11 +523,13 @@ preview is capped at one million vertices and triangles and 250,000 crease
 segments. These output limits bound native resource use; programs can use the
 whole modeling API without an operation whitelist.
 
-The macOS app starts design programs through `sandbox-exec` using `script.sb`.
-This denies networking and process creation, allows reads only from the
-installed runtime, worker, kernel library, system libraries and build
-directory, maps only the runtime, kernel and system libraries as executable,
-and allows writes only within that build directory. The worker receives a small
+The macOS app starts design programs and the serving worker through
+`sandbox-exec` using `script.sb`. This denies networking and process creation,
+allows reads only from the installed runtime, worker, kernel library, system
+libraries and build directory, maps only the runtime, kernel and system
+libraries as executable, and allows writes only within that build directory.
+File metadata is visible only for those paths and their ancestors, and symbolic
+links cannot be created. The worker receives a small
 environment allowlist without ambient API keys; `RAD_SDF_LIBRARY` and the
 profile's `KERNEL` parameter carry the kernel's real path, since sandbox rules
 match literal real paths. Runtime paths are provided as profile parameters
@@ -567,8 +571,8 @@ clearance, printing, 3MF export, validation and probes), motion and couplings,
 the serving and prepared workers, the agent tool transport and release
 tooling. The kernel tests need `RAD_SDF_LIBRARY` or a built kernel in the
 checkout. Opt-in macOS integration tests check builds inside the real native
-sandbox and its denial of external reads/writes, sockets and subprocesses. Run
-these outside another sandbox:
+sandbox and its denial of external reads/writes, metadata, symbolic links,
+sockets and subprocesses. Run these outside another sandbox:
 
 ```sh
 RAD_RUN_SANDBOX_TESTS=1 .build/cad-runtime/arm64/expanded/python/bin/python3 -m unittest discover -s Engine/tests -v

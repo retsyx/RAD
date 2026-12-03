@@ -125,6 +125,25 @@ result = box((4, 5, 6))
         preview = self.build(source)
         self.assertAlmostEqual(preview["volume"], 120, delta=1.2)
 
+    def test_metadata_outside_readable_paths_and_links_are_denied(self):
+        source = """
+from pathlib import Path
+import os
+output = Path(os.environ['RAD_MODEL_OUTPUT'])
+os.stat(output.parent)
+for action in [lambda: os.stat(PRIVATE_FIXTURE),
+               lambda: os.symlink(PRIVATE_FIXTURE, output / 'link')]:
+    try:
+        action()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError('Sandbox exposed a path outside the model folder')
+result = box((1, 2, 3))
+"""
+        preview = self.build(source)
+        self.assertAlmostEqual(preview["volume"], 6, delta=0.06)
+
 
 if __name__ == "__main__":
     unittest.main()

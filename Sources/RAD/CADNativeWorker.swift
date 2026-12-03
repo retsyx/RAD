@@ -7,6 +7,11 @@ import Foundation
 /// requests. Generated programs never run here; each build keeps its own
 /// sandboxed process.
 ///
+/// The graphs it reads were written by design programs, so the process runs
+/// in the same macOS sandbox as builds. It can write only this worker's
+/// scratch root, which holds the process's own scratch folder and every
+/// request's folder.
+///
 /// Requests run one at a time. A canceled caller returns at once; if its
 /// abandoned request has not finished after a short grace period, the worker
 /// is stopped so a long stale request cannot delay the next one. The process
@@ -20,6 +25,9 @@ actor CADNativeWorker {
     }
 
     private let temporaryDirectory: URL
+    /// The scratch root, kept by the process and the request folders inside
+    /// it; once none remains, the next request makes a new one.
+    private weak var root: EngineBuildArtifacts?
     private let idleTimeout: Duration
     private let cancellationGrace: Duration
     private var server: CADNativeServer?
@@ -44,8 +52,14 @@ actor CADNativeWorker {
 
     var isRunning: Bool { server?.isRunning ?? false }
 
-    /// Perform the request staged as `request.json` in `folder`. Results and
-    /// any error report stay in that folder.
+    /// A new folder for one request, inside the scratch root the worker
+    /// process can write.
+    func requestFolder() throws -> EngineBuildArtifacts {
+        try EngineBuildArtifacts.create(inside: scratchRoot(), token: UUID())
+    }
+
+    /// Perform the request staged as `request.json` in `folder`, one from
+    /// `requestFolder()`. Results and any error report stay in that folder.
     func perform(folder: URL, threads: Int, python: String) async throws -> Reply {
         await acquire()
         guard !Task.isCancelled else { release(); throw CancellationError() }
@@ -88,10 +102,17 @@ actor CADNativeWorker {
     private func running(python: String) throws -> CADNativeServer {
         if let server, server.isRunning { return server }
         let launch = try EngineService.workerLaunch(python: python)
-        let started = try CADNativeServer(launch: launch, temporaryDirectory: temporaryDirectory)
+        let started = try CADNativeServer(launch: launch, root: scratchRoot())
         server = started
         launches += 1
         return started
+    }
+
+    private func scratchRoot() throws -> EngineBuildArtifacts {
+        if let root { return root }
+        let created = try EngineBuildArtifacts.create(in: temporaryDirectory, token: UUID())
+        root = created
+        return created
     }
 
     private func finished(id: Int, server finishedServer: CADNativeServer) {
@@ -168,15 +189,17 @@ private final class CADNativeServer: @unchecked Sendable {
     private var buffer = Data()
     private var stopped = false
 
-    init(launch: EngineService.WorkerLaunch, temporaryDirectory: URL) throws {
+    /// Starts the process in the sandbox, able to write only `root`.
+    init(launch: EngineService.WorkerLaunch, root: EngineBuildArtifacts) throws {
         // Cache and temporary files live as long as the process.
-        scratch = try EngineBuildArtifacts.create(in: temporaryDirectory, token: UUID())
+        scratch = try EngineBuildArtifacts.create(inside: root, token: UUID())
         let environment = try EngineService.workerEnvironment(folder: scratch.folder, launch: launch)
+        let command = try EngineService.sandboxedCommand(launch, output: root.folder, arguments: ["--serve"])
         let requests = Pipe(), replies = Pipe()
         input = requests.fileHandleForWriting
         _ = fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1)
-        process.executableURL = launch.runtime
-        process.arguments = [launch.worker.path, "--serve"]
+        process.executableURL = command.executable
+        process.arguments = command.arguments
         process.currentDirectoryURL = scratch.folder
         process.environment = environment
         process.standardInput = requests

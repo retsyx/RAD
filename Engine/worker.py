@@ -5,7 +5,7 @@ Every invocation runs in its own process, keeping design programs, the native
 SDF kernel and meshing away from the app's main thread. A build runs one
 design program (sdf_build); the long-lived serving worker answers native
 geometry operations on a build's staged model.rsdf (sdf_ops). The macOS app
-sandboxes builds before launch.
+sandboxes both before launch.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from sdf_build import HostError, ModelError, build, runtime_info
 
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
 MAX_SPEC_BYTES = 2 * 1024 * 1024
-# Operations the unsandboxed serving worker accepts; it never runs programs.
+# Operations the serving worker accepts; it never runs programs.
 NATIVE_OPERATIONS = {"runtime", "measure", "clearance", "print_orient", "export", "validate", "probe"}
 
 
@@ -93,7 +93,7 @@ def run(request, output, threads, native_only=False):
     operation = spec.get("operation") if isinstance(spec, dict) else None
     native = isinstance(operation, str) and operation in NATIVE_OPERATIONS
     if native_only and not native:
-        # The serving worker runs outside the program sandbox.
+        # The serving worker outlives requests; each program gets its own process.
         raise ModelError("This worker performs only native geometry operations.")
     output.mkdir(parents=True, exist_ok=True)
     if operation is None:
