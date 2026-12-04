@@ -400,14 +400,20 @@ built coordinates; pair results are posed.
   with an sRGB color from the 3MF Materials and Properties Extension. Parts
   are re-meshed from a base cell of half the design's default preview cell
   size (its largest extent over 256), clamped to 0.05–0.5 mm, or `cellSize`,
-  coarsened so the unrefined mesh fits three quarters of 4,000,000 meshed
+  coarsened so the unrefined mesh fits three quarters of 20,000,000 meshed
   triangles; cells then halve up to three times until the triangles lie
   within 0.02 mm of the surface (within the budget), and the meshes are
   simplified within `tolerance` mm (default 0.01; at most a quarter of the
   cell; 0 keeps the full mesh), keeping sharp edges and corners
-  (SDF-DESIGN.md, "Mesh simplification"). Every part is meshed before any is
-  simplified. `maxDeviation` is the largest bound (mm) of the exported
-  triangles' distance from the surface.
+  (SDF-DESIGN.md, "Mesh simplification"). A file whose largest part spans
+  more than 512 of those cells (more than 256 mm at 0.5 mm) is meshed at
+  that part's largest extent over 512 instead, unless `cellSize` is given,
+  and the 0.02 mm and default 0.01 mm grow in proportion with cells larger
+  than 0.5 mm: a larger part exports as it would scaled down to 256 mm, and
+  a small part of a large design keeps the 0.5 mm cell in its own file.
+  Every part is meshed before any is simplified. `cellSize` and `tolerance`
+  report the coarsest file's; `maxDeviation` is the largest bound (mm) of
+  the exported triangles' distance from the surface.
 - `validate`: optional `cellSize` → `{ok, cellSize, parts: [{solid, closed,
   boundaryEdges, nonmanifoldEdges, components, cavities, previewCavities,
   volume, previewVolume, volumeChange}], warnings}`. Every part is re-meshed

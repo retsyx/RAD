@@ -72,6 +72,13 @@ MAX_CLEARANCE_POSES = 361
 EXPORT_TRIANGLE_BUDGET = 20_000_000
 EXPORT_MINIMUM_CELL = 0.05
 EXPORT_MAXIMUM_CELL = 0.5
+# A file whose largest part spans more than EXPORT_CELLS_ACROSS export cells
+# is meshed at that part's largest extent over EXPORT_CELLS_ACROSS instead,
+# and the deviation and simplification tolerances grow in proportion with
+# cells larger than EXPORT_MAXIMUM_CELL (export_growth): a part larger than
+# EXPORT_CELLS_ACROSS * EXPORT_MAXIMUM_CELL mm exports as it would scaled
+# down to that size.
+EXPORT_CELLS_ACROSS = 2 * PREVIEW_CELLS_ACROSS
 EXPORT_PROBE_FACTOR = 4
 EXPORT_MARGIN = 1.05
 MAX_EXPORT_REMESHES = 2
@@ -1201,24 +1208,41 @@ def default_cell(source):
     return max(float(np.max(hi - lo)) / PREVIEW_CELLS_ACROSS, PREVIEW_MINIMUM_CELL)
 
 
-def budget_cell(source, solids, cell, budget, threads):
-    """(cell, per-solid triangle estimates at it): `cell`, coarsened so a
-    uniform probe mesh at EXPORT_PROBE_FACTOR times it predicts at most
-    `budget` triangles for the solids (counted before refinement, as in
-    preview_cell_size)."""
-    probe = cell * EXPORT_PROBE_FACTOR
+def export_scales(source, files, cell):
+    """Each solid's cell as a multiple of the export cell `cell`, by solid
+    index, for `files` (the solids of each): 1, or in a file whose largest
+    part spans more than EXPORT_CELLS_ACROSS cells, that part's largest
+    extent (conservative bounds) over EXPORT_CELLS_ACROSS cells."""
+    scales = {}
+    for solids in files:
+        extent = max(float(np.max(hi - lo)) for lo, hi in map(source.bounds, solids))
+        scales.update(dict.fromkeys(solids, max(1.0, extent / (EXPORT_CELLS_ACROSS * cell))))
+    return scales
+
+
+def export_growth(cell):
+    """The factor by which the export's tolerances grow at `cell`."""
+    return max(1.0, cell / EXPORT_MAXIMUM_CELL)
+
+
+def budget_cell(source, solids, cell, scales, budget, threads):
+    """(cell, per-solid triangle estimates at it): `cell`, coarsened so
+    uniform probe meshes at EXPORT_PROBE_FACTOR times the solids' cells
+    (`cell` times their `scales`) predict at most `budget` triangles
+    (counted before refinement, as in preview_cell_size)."""
     estimates = []
     for solid in solids:
+        size = cell * scales[solid]
         try:
-            mesh = source.graph.mesh(source.roots[solid], cell_size=probe, crease_angle=PREVIEW_CREASE_ANGLE,
-                                     threads=threads, max_depth=0)
+            mesh = source.graph.mesh(source.roots[solid], cell_size=size * EXPORT_PROBE_FACTOR,
+                                     crease_angle=PREVIEW_CREASE_ANGLE, threads=threads, max_depth=0)
             if not len(mesh.triangles):  # a part smaller than the probe's cells
                 raise radsdf.SDFError("no surface at the probe's cell size")
             estimates.append(unrefined_triangles(mesh) * EXPORT_PROBE_FACTOR ** 2)
         except radsdf.SDFError:
             lo, hi = source.bounds(solid)
             a, b, c = (float(value) for value in hi - lo)
-            estimates.append(4.0 * (a * b + b * c + c * a) / (cell * cell))
+            estimates.append(4.0 * (a * b + b * c + c * a) / (size * size))
     triangles = sum(estimates)
     if triangles > budget:
         coarser = cell * math.sqrt(triangles / budget) * EXPORT_MARGIN
@@ -1229,44 +1253,46 @@ def budget_cell(source, solids, cell, budget, threads):
 
 def export_tolerance(spec, cell):
     """The export simplification tolerance at `cell`: the request's
-    "tolerance" (0 disables), else EXPORT_TOLERANCE, at most
-    EXPORT_TOLERANCE_CELLS of the cell either way."""
+    "tolerance" (0 disables), else EXPORT_TOLERANCE grown with the cell
+    (export_growth), at most EXPORT_TOLERANCE_CELLS of the cell either way."""
     value = spec.get("tolerance")
     if value is None:
-        value = EXPORT_TOLERANCE
+        value = EXPORT_TOLERANCE * export_growth(cell)
     elif not _number(value) or value < 0:
         raise ModelError("The export tolerance must be a nonnegative number of millimetres (0 keeps the full mesh).")
     return min(float(value), EXPORT_TOLERANCE_CELLS * cell)
 
 
-def closed_meshes(source, solids, cell, budget, threads, purpose, tolerance=None, refinement=None, estimates=None):
-    """Closed meshes of the solids at base cell `cell` within `budget`
-    triangles in total, coarsening (at most MAX_EXPORT_REMESHES times) when
-    a pass exceeds it. `refinement(cell)` gives the meshes' (deviation
-    tolerance mm, depth), whose refinement shares the budget in proportion
-    to `estimates` (base triangles per solid at `cell`). Every part is meshed
-    and counted (kept native) before any is simplified within
-    `tolerance(cell)` (0: none), so the budget bounds the meshing work and a
-    pass that exceeds it simplifies nothing. Returns (meshes, cell)."""
+def closed_meshes(source, solids, cell, scales, budget, threads, purpose, tolerance=None, refinement=None,
+                  estimates=None):
+    """Closed meshes of the solids, each at base cell `cell` times its
+    `scales` entry, within `budget` triangles in total, coarsening `cell`
+    (at most MAX_EXPORT_REMESHES times) when a pass exceeds it.
+    `refinement(size)` gives a mesh's (deviation tolerance mm, depth) at its
+    cell, whose refinement shares the budget in proportion to `estimates`
+    (base triangles per solid at `cell`). Every part is meshed and counted
+    (kept native) before any is simplified within `tolerance(size)` (0:
+    none), so the budget bounds the meshing work and a pass that exceeds it
+    simplifies nothing. Returns (meshes, cell)."""
     for attempt in range(MAX_EXPORT_REMESHES + 1):
         natives, triangles = [], 0
-        deviation, depth = refinement(cell) if refinement else (None, 0)
+        sizes = [cell * scales[solid] for solid in solids]
         try:
-            for index, solid in enumerate(solids):
+            for index, (solid, size) in enumerate(zip(solids, sizes)):
+                deviation, depth = refinement(size) if refinement else (None, 0)
                 room = part_budget(estimates, index, triangles, budget) if estimates else max(1, budget - triangles)
-                natives.append(source.native_mesh(solid, cell, threads, tolerance=deviation, max_depth=depth,
+                natives.append(source.native_mesh(solid, size, threads, tolerance=deviation, max_depth=depth,
                                                   max_triangles=room if depth else None))
                 stats = natives[-1].stats
                 if not stats["triangle_count"] or stats["boundary_edges"] or stats["nonmanifold_edges"]:
                     raise ModelError(f"{source.label(solid)} has no closed manifold surface at the {purpose} cell size of "
-                                     f"{cell:.4g} mm; choose a finer cell size or thicken its features.")
+                                     f"{size:.4g} mm; choose a finer cell size or thicken its features.")
                 triangles += stats["triangle_count"]
                 if triangles > budget:
                     break
             else:
-                simplify = tolerance(cell) if tolerance else 0.0
-                return [source.copied(solid, native, cell, simplify or None)
-                        for solid, native in zip(solids, natives)], cell
+                return [source.copied(solid, native, size, (tolerance(size) if tolerance else 0.0) or None)
+                        for solid, native, size in zip(solids, natives, sizes)], cell
         finally:
             for native in natives:
                 native.close()
@@ -1312,7 +1338,8 @@ def write_3mf_mesh(stream, mesh, solid, pose):
     for start in range(0, len(points), EXPORT_XML_BATCH):
         batch = points[start:start + EXPORT_XML_BATCH].astype(np.float64)
         rows = pose.apply(solid, batch).tolist()
-        stream.write("".join('<vertex x="%.17g" y="%.17g" z="%.17g"/>\n' % (x, y, z)
+        # Nine significant digits tell single-precision coordinates apart.
+        stream.write("".join('<vertex x="%.9g" y="%.9g" z="%.9g"/>\n' % (x, y, z)
                              for x, y, z in rows).encode("ascii"))
     stream.write(b"</vertices><triangles>\n")
     for start in range(0, len(mesh.triangles), EXPORT_XML_BATCH):
@@ -1373,7 +1400,9 @@ def write_3mf(path, meshes, solids, pose, attributes):
 def export(spec, source, output, threads):
     """Colored 3MF of the selected parts at their poses, re-meshed at export
     resolution and simplified within the export tolerance: one model.3mf, or
-    part-%04d.3mf per individualParts group."""
+    part-%04d.3mf per individualParts group. A file's cell and tolerances
+    grow with a largest part beyond EXPORT_CELLS_ACROSS cells (export_scales)
+    unless the request gives the cell size."""
     indices = selected_solids(spec.get("solidIndices"), source.solids)
     parts = spec.get("individualParts")
     if "individualParts" in spec:
@@ -1390,17 +1419,20 @@ def export(spec, source, output, threads):
             raise ModelError("Individual 3MF files must include every selected part exactly once.")
     attributes = export_part_attributes(spec.get("partPresentation", {}), source)
     pose = Pose(spec.get("solidTransforms", []), source.solids)
-    cell = positive_cell(spec, "export")
+    cell, scales = positive_cell(spec, "export"), dict.fromkeys(indices, 1.0)
     if cell is None:
         cell = min(max(default_cell(source) / 2, EXPORT_MINIMUM_CELL), EXPORT_MAXIMUM_CELL)
+        scales = export_scales(source, [indices] if parts is None else parts, cell)
     export_tolerance(spec, 1.0)  # refuses a malformed tolerance before meshing
-    cell, estimates = budget_cell(source, indices, cell, EXPORT_BASE_SHARE * EXPORT_TRIANGLE_BUDGET, threads)
-    meshes, cell = closed_meshes(source, indices, cell, EXPORT_TRIANGLE_BUDGET, threads, "export",
+    cell, estimates = budget_cell(source, indices, cell, scales, EXPORT_BASE_SHARE * EXPORT_TRIANGLE_BUDGET, threads)
+    meshes, cell = closed_meshes(source, indices, cell, scales, EXPORT_TRIANGLE_BUDGET, threads, "export",
                                  tolerance=lambda size: export_tolerance(spec, size),
-                                 refinement=lambda size: (EXPORT_DEVIATION, EXPORT_DEPTH), estimates=estimates)
+                                 refinement=lambda size: (EXPORT_DEVIATION * export_growth(size), EXPORT_DEPTH),
+                                 estimates=estimates)
     by_solid = dict(zip(indices, meshes))
-    report = {"solids": len(indices), "triangles": sum(len(mesh.triangles) for mesh in meshes), "cellSize": cell,
-              "tolerance": export_tolerance(spec, cell),
+    coarsest = cell * max(scales.values())
+    report = {"solids": len(indices), "triangles": sum(len(mesh.triangles) for mesh in meshes), "cellSize": coarsest,
+              "tolerance": export_tolerance(spec, coarsest),
               "meshedTriangles": sum(int(mesh.stats.get("unsimplified_triangles", len(mesh.triangles)))
                                      for mesh in meshes),
               "maxDeviation": max(float(mesh.stats["max_deviation"]) for mesh in meshes)}

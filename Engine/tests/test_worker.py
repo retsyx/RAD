@@ -1,13 +1,16 @@
 """Worker integration: requests, receipts, programs, parts, previews, the
 Examples and the native measurement and export operations."""
+from decimal import Decimal
 import json
 import math
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 import numpy as np
 
@@ -15,6 +18,7 @@ from sdf_test_support import (ROOT, assert_closed_and_outward, build, native, re
                               signed_volume)
 import sdf_build
 from sdf_build import ModelError, validate_spec, validation_hash
+import sdf_ops
 import worker
 
 
@@ -564,6 +568,52 @@ class MeasurementTests(unittest.TestCase):
         self.assertGreater(report["cellSize"], 0.05)
         corners, _ = read_3mf(folder / "model.3mf")
         self.assertAlmostEqual(signed_volume(corners) / (4 / 3 * math.pi * 1000), 1, delta=0.01)
+
+    def test_a_part_larger_than_512_export_cells_exports_as_it_would_scaled_to_that_size(self):
+        reports = []
+        for scale in (1, 8):  # 256 mm and 2,048 mm long; powers of two scale the lattice exactly
+            result, output = build(self, f"result = cylinder({4 * scale}, {256 * scale})")
+            report, folder = native(output, result, "export")
+            corners, _ = read_3mf(folder / "model.3mf")
+            self.assertAlmostEqual(signed_volume(corners) / (math.pi * 16 * 256 * scale ** 3), 1, delta=3e-3)
+            reports.append(report)
+        small, large = reports
+        self.assertEqual((small["cellSize"], small["tolerance"]), (0.5, 0.01))
+        self.assertEqual((large["cellSize"], large["tolerance"]), (4.0, 0.08))
+        self.assertEqual(large["meshedTriangles"], small["meshedTriangles"])
+        self.assertAlmostEqual(large["triangles"] / small["triangles"], 1, delta=0.02)
+        self.assertAlmostEqual(large["maxDeviation"] / small["maxDeviation"], 8, delta=0.5)
+        # A given cell size is used as it is.
+        result, output = build(self, "result = cylinder(8, 512)")
+        report, _ = native(output, result, "export", cellSize=0.5)
+        self.assertEqual((report["cellSize"], report["tolerance"]), (0.5, 0.01))
+
+    def test_a_small_part_exports_as_finely_as_ever_in_its_own_file_of_a_large_design(self):
+        result, output = build(self, "result = [cylinder(32, 2048), sphere(10, center=(100, 0, 0))]")
+        report, folder = native(output, result, "export")
+        self.assertEqual((report["cellSize"], report["tolerance"]), (4.0, 0.08))
+        _, (_, (_, _, _, together)) = read_3mf(folder / "model.3mf")
+        # Its own file follows its own size: a 0.5 mm cell and 0.01 mm tolerance.
+        report, folder = native(output, result, "export", individualParts=[[0], [1]])
+        self.assertEqual((report["cellSize"], report["tolerance"]), (4.0, 0.08))
+        corners, ((_, _, vertices, alone),) = read_3mf(folder / report["partFiles"][1]["path"])
+        self.assertGreater(len(alone), 4 * len(together))
+        self.assertAlmostEqual(signed_volume(corners) / (4 / 3 * math.pi * 1000), 1, delta=2e-3)
+        self.assertLess(np.abs(np.linalg.norm(vertices - [100, 0, 0], axis=1) - 10).max(), 0.011)
+
+    def test_3mf_vertices_keep_single_precision_coordinates_in_nine_digits(self):
+        rng = np.random.default_rng(7)
+        positions = np.unique((rng.standard_normal((4096, 3)) * [1e-3, 1.0, 4e3]).astype(np.float32), axis=0)
+        mesh = mock.Mock(positions=positions, triangles=np.arange(len(positions) // 3 * 3).reshape(-1, 3))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.3mf"
+            sdf_ops.write_3mf(path, [mesh], [0], sdf_ops.Pose([], 1), {})
+            _, ((_, _, vertices, _),) = read_3mf(path)
+            with zipfile.ZipFile(path) as package:
+                text = package.read("3D/3dmodel.model").decode("ascii")
+        self.assertTrue(np.array_equal(vertices.astype(np.float32), positions))
+        self.assertEqual(max(len(Decimal(value).as_tuple().digits)
+                             for value in re.findall(r' [xyz]="([^"]+)"', text)), 9)
 
     def test_selection_operations_reject_invalid_indices_and_items(self):
         result, output = build(self, "result = box((1, 2, 3))")
