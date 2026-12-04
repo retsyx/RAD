@@ -75,13 +75,17 @@ struct RepairReport {
     uint64_t removed = 0;      // triangles removed (with specks and by edge collapses)
     uint64_t flipped = 0;      // edges flipped
     uint64_t moved = 0;        // vertices moved
+    uint64_t refilled = 0;     // holes cut and triangulated again
     uint64_t folded = 0;       // triangles still facing against the field
-    uint64_t coincident = 0;   // vertices still sharing a position with another
+    uint64_t thin = 0;         // triangles still lower than the spacing
+    uint64_t crossing = 0;     // pairs of triangles still crossing
+    uint64_t coincident = 0;   // pairs of vertices still closer than the spacing
     double max_deviation = 0;  // largest sampled estimated deviation of the triangles it changed
 };
 
 struct RepairSettings {
     double tolerance;      // the surface may move by this much (model units)
+    double spacing;        // no two vertices stay closer, no triangle lower (0: only vertices at one position part)
     double gradient_step;  // finite-difference step for normals
     int threads;
     bool spatial_order;    // measure in Morton order (costly fields)
@@ -90,10 +94,12 @@ struct RepairSettings {
 // Finishes a closed manifold surface as a solid for other software, which
 // shares vertices by position and takes every shell for a body (repair.cpp):
 // drops shells thinner than the tolerance (but the largest), removes
-// triangles facing against the field and leaves no two vertices at one
-// position. Keeps the surface closed and manifold; where it is not, it
-// leaves that part alone. Updates the surface's marks and normals, when it
-// has them. Deterministic for any thread count.
+// triangles that face against the field, are lower than the spacing or
+// cross another, and leaves no two vertices closer than the spacing. Keeps
+// the surface closed and manifold; where it is not, it leaves that part
+// alone, as it does what it cannot improve (the report counts it). Updates
+// the surface's marks and normals, when it has them. Deterministic for any
+// thread count.
 RepairReport repair_surface(const MeshField &field, const RepairSettings &settings, Surface &surface);
 
 // Fixed-size chunking helper: chunk count for `count` items of `size`.

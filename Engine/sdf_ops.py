@@ -17,6 +17,7 @@ along SDF gradients; volumes and orientations come from meshes.
 from __future__ import annotations
 
 import collections
+import itertools
 import math
 import os
 from pathlib import Path
@@ -93,9 +94,17 @@ EXPORT_BASE_SHARE = 0.75
 # that mesh (at least two cells thick) keep their two sides apart.
 EXPORT_TOLERANCE = 0.01
 EXPORT_TOLERANCE_CELLS = 0.25
+# No two vertices of an exported mesh stay closer than this (mm) and no
+# triangle lower, growing with the cell like the tolerances and at most this
+# fraction of the cell; vertices of different objects of a file stay half of
+# it apart (the writer moves one by no more). Readers that share vertices
+# within a micron, or round them to microns, read the same solids.
+EXPORT_SPACING = 0.004
+EXPORT_SPACING_CELLS = 0.08
+EXPORT_APART = 1.0625  # spacings between two objects' vertices once the writer parts them
 EXPORT_DEFAULT_COLOR = "#B3BFCC"  # PartColorState.defaultFinish in 8-bit sRGB
 EXPORT_XML_BATCH = 8_192
-EXPORT_SEPARATIONS = 4  # rounds of moving vertices that objects of a file share
+EXPORT_SEPARATIONS = 4  # rounds of parting vertices of different objects of a file
 THREE_MF_MODEL_PATH = "3D/3dmodel.model"
 THREE_MF_HEADER = b'<?xml version="1.0" encoding="UTF-8"?>\n'
 THREE_MF_CONTENT_TYPES = THREE_MF_HEADER + b'''<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -260,23 +269,26 @@ class Source:
         return self.copied(solid, self.native_mesh(solid, cell, threads, **refinement), cell)
 
     def native_mesh(self, solid, cell, threads, *, tolerance=None, max_depth=0, max_triangles=None, lattice=0,
-                    solid_finish=False):
+                    solid_finish=False, spacing=0.0):
         """The part's mesh kept native (radsdf.NativeMesh), to count first:
         uniform unless `max_depth` lets cells split to meet `tolerance` mm
         within `max_triangles`; on grid `lattice`, finished for other
-        software when `solid_finish` (Graph.native_mesh)."""
+        software when `solid_finish`, with vertices `spacing` apart
+        (Graph.native_mesh)."""
         try:
             return self.graph.native_mesh(self.roots[solid], cell_size=cell, crease_angle=PREVIEW_CREASE_ANGLE,
                                           threads=threads, tolerance=tolerance, max_depth=max_depth,
-                                          max_triangles=max_triangles, lattice=lattice, solid=solid_finish)
+                                          max_triangles=max_triangles, lattice=lattice, solid=solid_finish,
+                                          spacing=spacing)
         except radsdf.SDFError as error:
             raise self.meshing_error(solid, cell, error) from error
 
-    def copied(self, solid, native, cell, simplify=None):
+    def copied(self, solid, native, cell, simplify=None, spacing=0.0):
         """A native_mesh() result as a Mesh, simplified within `simplify` mm
-        when given; frees the native mesh."""
+        when given, then with vertices `spacing` apart if it was finished
+        for other software; frees the native mesh."""
         try:
-            return native.mesh(simplify)
+            return native.mesh(simplify, spacing)
         except radsdf.SDFError as error:
             raise self.meshing_error(solid, cell, error) from error
 
@@ -1254,6 +1266,12 @@ def budget_cell(source, solids, cell, scales, budget, threads):
     return cell, estimates
 
 
+def export_spacing(cell):
+    """The least distance between the vertices of a mesh exported at `cell`
+    (EXPORT_SPACING, EXPORT_SPACING_CELLS)."""
+    return min(EXPORT_SPACING * export_growth(cell), EXPORT_SPACING_CELLS * cell)
+
+
 def export_tolerance(spec, cell):
     """The export simplification tolerance at `cell`: the request's
     "tolerance" (0 disables), else EXPORT_TOLERANCE grown with the cell
@@ -1272,7 +1290,8 @@ def closed_meshes(source, solids, cell, scales, budget, threads, purpose, tolera
     `scales` entry, within `budget` triangles in total, coarsening `cell`
     (at most MAX_EXPORT_REMESHES times) when a pass exceeds it. Each is
     finished for other software (Graph.native_mesh, solid) on the grid
-    `lattices` gives its solid (default 0).
+    `lattices` gives its solid (default 0), its vertices export_spacing
+    apart once it is simplified, or as meshed when it is not.
     `refinement(size)` gives a mesh's (deviation tolerance mm, depth) at its
     cell, whose refinement shares the budget in proportion to `estimates`
     (base triangles per solid at `cell`). Every part is meshed and counted
@@ -1282,13 +1301,15 @@ def closed_meshes(source, solids, cell, scales, budget, threads, purpose, tolera
     for attempt in range(MAX_EXPORT_REMESHES + 1):
         natives, triangles = [], 0
         sizes = [cell * scales[solid] for solid in solids]
+        simplify = [(tolerance(size) if tolerance else 0.0) or None for size in sizes]
         try:
             for index, (solid, size) in enumerate(zip(solids, sizes)):
                 deviation, depth = refinement(size) if refinement else (None, 0)
                 room = part_budget(estimates, index, triangles, budget) if estimates else max(1, budget - triangles)
                 natives.append(source.native_mesh(solid, size, threads, tolerance=deviation, max_depth=depth,
                                                   max_triangles=room if depth else None,
-                                                  lattice=lattices[solid] if lattices else 0, solid_finish=True))
+                                                  lattice=lattices[solid] if lattices else 0, solid_finish=True,
+                                                  spacing=0.0 if simplify[index] else export_spacing(size)))
                 stats = natives[-1].stats
                 if not stats["triangle_count"] or stats["boundary_edges"] or stats["nonmanifold_edges"]:
                     raise ModelError(f"{source.label(solid)} has no closed manifold surface at the {purpose} cell size of "
@@ -1297,8 +1318,8 @@ def closed_meshes(source, solids, cell, scales, budget, threads, purpose, tolera
                 if triangles > budget:
                     break
             else:
-                return [source.copied(solid, native, size, (tolerance(size) if tolerance else 0.0) or None)
-                        for solid, native, size in zip(solids, natives, sizes)], cell
+                return [source.copied(solid, native, size, within, export_spacing(size))
+                        for solid, native, size, within in zip(solids, natives, sizes, simplify)], cell
         finally:
             for native in natives:
                 native.close()
@@ -1349,36 +1370,154 @@ def written_vertices(mesh, solid, pose):
     return points, index.reshape(-1).astype(np.uint32)
 
 
-def separate_objects(objects):
-    """Moves vertices in `objects` (each (N, 3) single precision, one row per
-    position, changed in place) so that no two objects share a position:
-    where k earlier objects have a vertex, a vertex moves k steps along x,
-    each one single-precision step of the largest coordinate (so the objects
-    stay apart wherever a reader moves them within their bounds). Parts that
-    share a sharp corner have a vertex exactly there, and a reader that
-    merges a file's objects into one mesh by position would find edges with
-    four triangles between two such corners."""
-    if len(objects) < 2:
-        return
+def close_vertices(points, owners, spacing):
+    """Pairs (i, j), i before j, of rows of `points` (single precision)
+    closer than `spacing` whose `owners` differ, in order. Two such rows
+    share a cell of one of eight grids of cells two spacings wide, each
+    offset by one spacing or none along every axis."""
+    found = []
+    scaled = points.astype(np.float64) / (2.0 * spacing)
+    for shift in itertools.product((0.0, 0.5), repeat=3):
+        cells = np.floor(scaled + shift).astype(np.int64)
+        keys = cells[:, 0] * 73856093 ^ cells[:, 1] * 19349663 ^ cells[:, 2] * 83492791  # wraps; equal for a cell
+        order = np.argsort(keys, kind="stable")
+        keys = keys[order]
+        for step in range(1, len(keys)):
+            same = np.flatnonzero(keys[step:] == keys[:-step])
+            if not len(same):
+                break
+            first, second = order[same], order[same + step]
+            close = owners[first] != owners[second]
+            close[close] = np.linalg.norm(points[first[close]].astype(np.float64)
+                                          - points[second[close]], axis=1) < spacing
+            found.append(np.stack([np.minimum(first, second)[close], np.maximum(first, second)[close]], axis=1))
+    return np.unique(np.concatenate(found), axis=0) if found else np.zeros((0, 2), dtype=np.int64)
+
+
+def _sides(a, b, c, d):
+    """The sign of the volume of each tetrahedron a, b, c, d (rows of
+    points), 0 where rounding could change it."""
+    u, v, w = b - a, c - a, d - a
+    value = np.einsum("ij,ij->i", np.cross(u, v), w)
+    scale = np.linalg.norm(u, axis=1) * np.linalg.norm(v, axis=1) * np.linalg.norm(w, axis=1)
+    return np.where(np.abs(value) > 1e-11 * scale, np.sign(value), 0.0)
+
+
+def triangles_cross(first, first_vertices, second, second_vertices):
+    """Per row, whether triangle `first` (corners (N, 3, 3), vertex indices
+    (N, 3)) and triangle `second` cross: an edge of one passes through the
+    interior of the other. Triangles that share an edge do not, and an edge
+    from a vertex they share is not tried (as the kernel finishes meshes)."""
+    apart = (first_vertices[:, :, None] == second_vertices[:, None, :]).sum(axis=(1, 2)) < 2
+    crossing = np.zeros(len(first), dtype=bool)
+    for edges, ends, face, corners in ((first, first_vertices, second, second_vertices),
+                                       (second, second_vertices, first, first_vertices)):
+        for k in range(3):
+            tail, head = edges[:, k], edges[:, (k + 1) % 3]
+            free = apart & ~((ends[:, k, None] == corners) | (ends[:, (k + 1) % 3, None] == corners)).any(axis=1)
+            rows = np.flatnonzero(free)
+            rows = rows[_sides(face[rows, 0], face[rows, 1], face[rows, 2], tail[rows])
+                        * _sides(face[rows, 0], face[rows, 1], face[rows, 2], head[rows]) < 0]
+            around = [_sides(tail[rows], head[rows], face[rows, i], face[rows, (i + 1) % 3]) for i in range(3)]
+            crossing[rows[(around[0] == around[1]) & (around[1] == around[2]) & (around[0] != 0)]] = True
+    return crossing
+
+
+def separate_objects(objects, faces, spacing):
+    """Moves vertices of `objects` (each (N, 3) single precision, one row per
+    position, changed in place; `faces` their triangles) until no vertex of
+    one object is closer than `spacing` to a vertex of another, so a reader
+    that merges a file's objects into one mesh and shares vertices by
+    position, within a smaller tolerance or after rounding them to a finer
+    grid, joins no two objects. Parts that share a sharp corner each have a
+    vertex exactly there.
+
+    One vertex of a pair moves EXPORT_APART spacings from the other,
+    straight away from it or else toward the centre of its own neighbours,
+    when each of its triangles keeps the facing it had at first and its
+    height then (or the spacing), none of them comes to cross another
+    triangle of its object, and it comes no closer than the spacing to any
+    other vertex of the file; a mesh finished for other software has twice
+    that room. Returns the number of pairs it could not part."""
+    if len(objects) < 2 or not spacing > 0:
+        return 0
     sizes = np.cumsum([0] + [len(points) for points in objects])
-    largest = max((float(np.abs(points).max()) for points in objects if len(points)), default=0.0)
-    unit = np.spacing(np.float32(largest)) if largest > 0 else np.finfo(np.float32).tiny
+    owners = np.repeat(np.arange(len(objects)), np.diff(sizes))
+    first = {}  # per object with a vertex to move: its points, its triangles' boxes and each vertex's triangles, at first
+
+    def moved(merged, order, xs, vertex, other):
+        index = int(owners[vertex])
+        local, triangles = vertex - int(sizes[index]), faces[index]
+        if index not in first:
+            by_vertex = np.argsort(triangles.reshape(-1), kind="stable")
+            corners = objects[index][triangles]
+            first[index] = (objects[index].copy(), corners.min(axis=1), corners.max(axis=1), by_vertex // 3,
+                            np.searchsorted(triangles.reshape(-1)[by_vertex], np.arange(len(objects[index]) + 1)))
+        initial, low, high, triangle_of, start = first[index]
+        fan = triangle_of[start[local]:start[local + 1]]
+        around = triangles[fan]
+        before = initial[around].astype(np.float64)
+        after = objects[index][around].astype(np.float64)
+        here, there = merged[vertex].astype(np.float64), merged[other].astype(np.float64)
+        ring = np.unique(around[around != local])
+        centre = objects[index][ring].astype(np.float64).mean(axis=0) if len(ring) else here
+        targets = []
+        for direction, origin in ((here - there, there), (centre - here, here)):
+            length = float(np.linalg.norm(direction))
+            if length > 0:
+                targets.append(origin + direction * (EXPORT_APART * spacing / length))
+        for target in targets:
+            rounded = target.astype(np.float32)
+            target = rounded.astype(np.float64)
+            # Vertices moved since the rows were sorted lie within a little over two spacings of their place then.
+            lo, hi = np.searchsorted(xs, [target[0] - 3.25 * spacing, target[0] + 3.25 * spacing])
+            near = order[lo:hi]
+            near = near[near != vertex]
+            if len(near) and float(np.linalg.norm(merged[near].astype(np.float64) - target, axis=1).min()) < spacing:
+                continue
+            after[around == local] = target
+            normals = [np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]) for corners in (before, after)]
+            heights = [np.linalg.norm(normal, axis=1)
+                       / np.maximum(np.linalg.norm(corners - np.roll(corners, 1, axis=1), axis=2).max(axis=1), 1e-300)
+                       for normal, corners in zip(normals, (before, after))]
+            if (np.any(np.einsum("ij,ij->i", *normals) <= 0)
+                    or np.any(heights[1] < np.minimum(heights[0], spacing) * (1 - 1e-9))):
+                continue
+            # Its triangles against the object's others near them (the boxes are those at first: no vertex has
+            # moved further than a little over two spacings since).
+            reach = 3.25 * spacing
+            others = np.flatnonzero(np.all((low <= after.max(axis=(0, 1)) + reach)
+                                           & (high >= after.min(axis=(0, 1)) - reach), axis=1))
+            others = others[~np.isin(others, fan)]
+            rows, columns = np.repeat(np.arange(len(fan)), len(others)), np.tile(others, len(fan))
+            if triangles_cross(after[rows], around[rows], objects[index][triangles[columns]].astype(np.float64),
+                               triangles[columns]).any():
+                continue
+            objects[index][local] = merged[vertex] = rounded
+            return True
+        return False
+
+    left = 0
     for _ in range(EXPORT_SEPARATIONS):
-        merged = np.concatenate(objects) + np.float32(0)  # -0 as 0
-        bits = merged.view(np.uint32).astype(np.uint64)
-        # Rows in order of their exact coordinates, earlier objects first among equals.
-        order = np.lexsort((bits[:, 2], bits[:, 0] << np.uint64(32) | bits[:, 1]))
-        same = np.all(merged[order[1:]] == merged[order[:-1]], axis=1)
-        if not same.any():
-            return
-        # How many earlier rows share each row's position.
-        place = np.arange(1, len(order))
-        place = (place - np.maximum.accumulate(np.where(same, 0, place)))[same]
-        rows = order[1:][same]
-        moved = merged[rows, 0] + place.astype(np.float32) * unit
-        for index, points in enumerate(objects):
-            mine = (rows >= sizes[index]) & (rows < sizes[index + 1])
-            points[rows[mine] - sizes[index], 0] = moved[mine]
+        merged = np.concatenate(objects)
+        pairs = close_vertices(merged, owners, spacing)
+        if not len(pairs):
+            return 0
+        order = np.argsort(merged[:, 0], kind="stable")
+        xs = merged[order, 0].astype(np.float64)
+        done, left = set(), 0
+        for one, two in pairs.tolist():
+            if float(np.linalg.norm(merged[one].astype(np.float64) - merged[two])) >= spacing:
+                continue
+            for vertex, other in ((two, one), (one, two)):  # the later object's vertex first
+                if vertex not in done and moved(merged, order, xs, vertex, other):
+                    done.add(vertex)
+                    break
+            else:
+                left += 1
+        if not done:
+            break
+    return left
 
 
 def write_3mf_mesh(stream, points, triangles, solid):
@@ -1413,8 +1552,9 @@ def three_mf_entry(name):
     return entry
 
 
-def write_3mf(path, meshes, solids, pose, attributes):
-    """Write a standard 3MF package with a named, colored mesh per solid."""
+def write_3mf(path, meshes, solids, pose, attributes, spacing=EXPORT_SPACING / 2):
+    """Write a standard 3MF package with a named, colored mesh per solid,
+    their vertices `spacing` apart (separate_objects)."""
     presentation = [attributes.get(solid, (Source.label(solid), EXPORT_DEFAULT_COLOR)) for solid in solids]
     colors = dict.fromkeys(color for _, color in presentation)
     # A single color per property group works with readers that use object pid
@@ -1422,7 +1562,8 @@ def write_3mf(path, meshes, solids, pose, attributes):
     color_ids = {color: identifier for identifier, color in enumerate(colors, 1)}
     first_object_id = len(color_ids) + 1
     vertices = [written_vertices(mesh, solid, pose) for mesh, solid in zip(meshes, solids)]
-    separate_objects([points for points, _ in vertices])
+    faces = [index[mesh.triangles] for mesh, (_, index) in zip(meshes, vertices)]
+    separate_objects([points for points, _ in vertices], faces, spacing)
     staged = path.with_name(path.name + ".tmp")
     try:
         with ZipFile(staged, "w", allowZip64=False) as package:
@@ -1435,11 +1576,11 @@ def write_3mf(path, meshes, solids, pose, attributes):
                              b'<metadata name="Application">RAD</metadata>\n<resources>\n')
                 for color, identifier in color_ids.items():
                     stream.write(f'<m:colorgroup id="{identifier}"><m:color color="{color}"/></m:colorgroup>\n'.encode("ascii"))
-                for identifier, ((name, color), mesh, solid, (points, index)) in enumerate(
-                        zip(presentation, meshes, solids, vertices), first_object_id):
+                for identifier, ((name, color), solid, (points, _), triangles) in enumerate(
+                        zip(presentation, solids, vertices, faces), first_object_id):
                     stream.write(f'<object id="{identifier}" type="model" name={quoteattr(name)} '
                                  f'pid="{color_ids[color]}" pindex="0">\n'.encode("utf-8"))
-                    write_3mf_mesh(stream, points, index[mesh.triangles], solid)
+                    write_3mf_mesh(stream, points, triangles, solid)
                     stream.write(b"</object>\n")
                 stream.write(b"</resources><build>\n")
                 for identifier in range(first_object_id, first_object_id + len(solids)):
@@ -1496,13 +1637,17 @@ def export(spec, source, output, threads):
               "meshedTriangles": sum(int(mesh.stats.get("unsimplified_triangles", len(mesh.triangles)))
                                      for mesh in meshes),
               "maxDeviation": max(float(mesh.stats["max_deviation"]) for mesh in meshes)}
+    # A file's objects keep half the least spacing of their meshes.
+    def spacing(file):
+        return min(export_spacing(cell * scales[solid]) for solid in file) / 2
+
     if parts is None:
-        write_3mf(output / "model.3mf", meshes, indices, pose, attributes)
+        write_3mf(output / "model.3mf", meshes, indices, pose, attributes, spacing(indices))
         return report
     files = []
     for position, part in enumerate(parts):
         name = f"part-{position:04d}.3mf"
-        write_3mf(output / name, [by_solid[index] for index in part], part, pose, attributes)
+        write_3mf(output / name, [by_solid[index] for index in part], part, pose, attributes, spacing(part))
         files.append({"path": name, "solidIndices": part})
     report["partFiles"] = files
     return report

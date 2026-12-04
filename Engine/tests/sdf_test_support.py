@@ -126,7 +126,78 @@ def _groups(count, pairs):
     return label
 
 
-def mesh_faults(vertices, triangles):
+def _sides(a, b, c, d):
+    """The sign of the volume of each tetrahedron a, b, c, d (rows), 0 where
+    rounding could change it."""
+    u, v, w = b - a, c - a, d - a
+    value = np.einsum("ij,ij->i", np.cross(u, v), w)
+    scale = np.linalg.norm(u, axis=1) * np.linalg.norm(v, axis=1) * np.linalg.norm(w, axis=1)
+    return np.where(np.abs(value) > 1e-11 * scale, np.sign(value), 0.0)
+
+
+def _crossing_pairs(vertices, triangles, chunk=2_000_000):
+    """How many pairs of triangles cross: an edge of one passes through the
+    interior of the other. Triangles that share an edge are not tried, nor
+    is an edge from a vertex they share."""
+    corners = vertices[triangles]
+    lo, hi = corners.min(axis=1), corners.max(axis=1)
+    order = np.argsort(lo[:, 0], kind="stable")
+    lo, hi = lo[order], hi[order]
+    # Sweep along x: each triangle against the later ones that start before it ends.
+    counts = np.searchsorted(lo[:, 0], hi[:, 0], side="right") - np.arange(len(order)) - 1
+    total, start, crossing = np.cumsum(counts), 0, 0
+    while start < len(order):
+        stop = max(start + 1, int(np.searchsorted(total, (total[start - 1] if start else 0) + chunk, side="right")))
+        rows = np.arange(start, min(stop, len(order)))
+        start = stop
+        first = np.repeat(rows, counts[rows])
+        second = first + 1 + np.arange(len(first)) - np.repeat(np.cumsum(counts[rows]) - counts[rows], counts[rows])
+        boxes = np.all((lo[second, 1:] <= hi[first, 1:]) & (lo[first, 1:] <= hi[second, 1:]), axis=1)
+        first, second = order[first[boxes]], order[second[boxes]]
+        apart = (triangles[first][:, :, None] == triangles[second][:, None, :]).sum(axis=(1, 2)) < 2
+        first, second = first[apart], second[apart]
+        proper = np.zeros(len(first), dtype=bool)
+        for edges, faces in ((first, second), (second, first)):
+            c0, c1, c2 = corners[faces, 0], corners[faces, 1], corners[faces, 2]
+            for k in range(3):
+                tail, head = triangles[edges, k], triangles[edges, (k + 1) % 3]
+                free = ~((triangles[faces] == tail[:, None]) | (triangles[faces] == head[:, None])).any(axis=1)
+                a, b = vertices[tail], vertices[head]
+                rows = np.flatnonzero(free & (_sides(c0, c1, c2, a) * _sides(c0, c1, c2, b) < 0))
+                if not len(rows):
+                    continue
+                around = [_sides(a[rows], b[rows], p[rows], q[rows]) for p, q in ((c0, c1), (c1, c2), (c2, c0))]
+                proper[rows[(around[0] == around[1]) & (around[1] == around[2]) & (around[0] != 0)]] = True
+        crossing += int(proper.sum())
+    return crossing
+
+
+def _close_pairs(vertices, reach):
+    """How many pairs of vertices are closer than reach."""
+    if not reach > 0 or len(vertices) < 2:
+        return 0
+    cells = np.floor(vertices / reach).astype(np.int64)
+    cells -= cells.min(axis=0) - 1
+    span = cells.max(axis=0) + 2
+    key = (cells[:, 0] * span[1] + cells[:, 1]) * span[2] + cells[:, 2]
+    order = np.argsort(key, kind="stable")
+    ordered, count = key[order], 0
+    # Each vertex against those of its own cell and of half of the cells around it.
+    for offset in itertools.product((-1, 0, 1), repeat=3):
+        if offset < (0, 0, 0):
+            continue
+        other = key + (offset[0] * span[1] + offset[1]) * span[2] + offset[2]
+        low, high = np.searchsorted(ordered, other, side="left"), np.searchsorted(ordered, other, side="right")
+        sizes = high - low
+        rows = np.repeat(np.arange(len(vertices)), sizes)
+        columns = order[np.arange(len(rows)) - np.repeat(np.cumsum(sizes) - sizes, sizes) + np.repeat(low, sizes)]
+        near = np.linalg.norm(vertices[rows] - vertices[columns], axis=1) < reach
+        count += int(np.sum(near & (rows < columns) if offset == (0, 0, 0) else near))
+    return count
+
+
+def mesh_faults(vertices, triangles, spacing=0.0):
+
     """What other software rejects in an indexed triangle mesh, counted
     independently of the kernel:
     - coincident: vertices at the position of an earlier vertex,
@@ -135,6 +206,11 @@ def mesh_faults(vertices, triangles):
     - unpaired: edges that do not join exactly two triangles running along
       them in opposite directions,
     - pinched: vertices whose triangles do not form one fan,
+    - crossing: pairs of triangles where an edge of one passes through the
+      other,
+    - close: pairs of vertices closer than `spacing`, which a reader that
+      shares vertices within a tolerance, or rounds them to a grid, joins,
+    - low: triangles whose shortest altitude is below `spacing`,
     and `volumes`, the volume each connected shell encloses (negative when it
     faces inward), largest first."""
     vertices = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
@@ -165,6 +241,9 @@ def mesh_faults(vertices, triangles):
     volumes = np.bincount(shell.reshape(-1), weights=np.einsum("ij,ij->i", local[:, 0], np.cross(local[:, 1], local[:, 2])) / 6)
     used = np.zeros(count, dtype=bool)
     used[triangles.reshape(-1)] = True
+    longest = np.linalg.norm(corners - np.roll(corners, 1, axis=1), axis=2).max(axis=1)
     return {"coincident": count - len(np.unique(vertices, axis=0)), "unused": int(np.sum(~used)),
             "flat": int(np.sum(np.linalg.norm(normals, axis=1) == 0)), "unpaired": unpaired, "pinched": pinched,
+            "crossing": _crossing_pairs(vertices, triangles), "close": _close_pairs(vertices, spacing),
+            "low": int(np.sum(np.linalg.norm(normals, axis=1) < spacing * longest)),
             "volumes": sorted(volumes.tolist(), key=abs, reverse=True)}

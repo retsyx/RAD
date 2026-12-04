@@ -723,6 +723,7 @@ std::unique_ptr<rsdf_mesh> build_mesh(const rsdf_graph &graph, uint32_t node, co
     mesh->gradient_step = 1e-4 * h;
     mesh->spatial_order = n.sorts_queries;
     mesh->solid = options->solid != 0;
+    if (!(options->spacing >= 0) || !(options->spacing <= h)) throw Error("spacing must be between 0 and the cell size");
     if (!empty) {
         MeshSettings settings;
         settings.cell_size = h;
@@ -739,7 +740,8 @@ std::unique_ptr<rsdf_mesh> build_mesh(const rsdf_graph &graph, uint32_t node, co
         settings.spatial_order = n.sorts_queries;
         Surface surface = extract_surface(field, settings);
         if (options->solid) {
-            const RepairSettings repair{tolerance, settings.gradient_step, settings.threads, settings.spatial_order};
+            const RepairSettings repair{tolerance, options->spacing, settings.gradient_step, settings.threads,
+                                        settings.spatial_order};
             surface.max_deviation = std::fmax(surface.max_deviation, repair_surface(field, repair, surface).max_deviation);
         }
         Finisher(surface, field, settings.gradient_step, crease, settings.threads, settings.spatial_order).run(*mesh);
@@ -781,6 +783,8 @@ std::unique_ptr<rsdf_mesh> simplify_mesh(const rsdf_graph &graph, uint32_t node,
     mesh->gradient_step = source->gradient_step;
     mesh->spatial_order = source->spatial_order;
     mesh->solid = source->solid;
+    if (!(options->spacing >= 0) || !(options->spacing <= source->stats.cell_size))
+        throw Error("spacing must be between 0 and the cell size");
     if (!source->triangles.empty()) {
         MeshField field{&graph, node, {}, {}};
         std::copy(source->box_lo, source->box_lo + 3, field.lo);
@@ -802,7 +806,8 @@ std::unique_ptr<rsdf_mesh> simplify_mesh(const rsdf_graph &graph, uint32_t node,
         surface.active_cells = source->stats.active_cells;
         double deviation = measure_surface(field, surface, source->gradient_step, threads, source->spatial_order);
         if (source->solid) {
-            const RepairSettings repair{tolerance, source->gradient_step, threads, source->spatial_order};
+            const RepairSettings repair{tolerance, options->spacing, source->gradient_step, threads,
+                                        source->spatial_order};
             deviation = std::fmax(deviation, repair_surface(field, repair, surface).max_deviation);
         }
         mesh->stats.max_deviation = kDeviationMargin * deviation;

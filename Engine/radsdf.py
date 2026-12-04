@@ -1781,7 +1781,7 @@ def serialize(roots):
 
 _LIBRARY_NAME = "libRADSDF.dylib"
 _LIBRARY_VARIABLE = "RAD_SDF_LIBRARY"
-_ABI_VERSION = 4
+_ABI_VERSION = 5
 _REFINE_STEPS = 6  # the kernel's documented default crossing refinement
 _MIN_CREASE_ANGLE = 1e-9  # degrees; a crease angle of 0 creases every edge
 
@@ -1795,7 +1795,8 @@ class _MeshOptions(ctypes.Structure):
                 ("refine_steps", ctypes.c_int32), ("bounds_lo", ctypes.c_double * 3),
                 ("bounds_hi", ctypes.c_double * 3), ("bounds_valid", ctypes.c_int32),
                 ("max_depth", ctypes.c_int32), ("tolerance", ctypes.c_double),
-                ("max_triangles", ctypes.c_uint64), ("lattice", ctypes.c_uint32), ("solid", ctypes.c_int32)]
+                ("max_triangles", ctypes.c_uint64), ("lattice", ctypes.c_uint32), ("solid", ctypes.c_int32),
+                ("spacing", ctypes.c_double)]
 
 
 class _MeshStats(ctypes.Structure):
@@ -1813,7 +1814,8 @@ class _MeshStats(ctypes.Structure):
 
 
 class _SimplifyOptions(ctypes.Structure):
-    _fields_ = [("tolerance", ctypes.c_double), ("threads", ctypes.c_int32), ("reserved", ctypes.c_int32)]
+    _fields_ = [("tolerance", ctypes.c_double), ("threads", ctypes.c_int32), ("reserved", ctypes.c_int32),
+                ("spacing", ctypes.c_double)]
 
 
 class _FieldReport(ctypes.Structure):
@@ -2204,7 +2206,7 @@ class Graph:
                                 max_depth=max_depth, max_triangles=max_triangles).mesh(simplify)
 
     def native_mesh(self, target, cell_size=None, crease_angle=35.0, max_cells=None, threads=0, bounds=None,
-                    *, tolerance=None, max_depth=3, max_triangles=None, lattice=0, solid=False):
+                    *, tolerance=None, max_depth=3, max_triangles=None, lattice=0, solid=False, spacing=0.0):
         """The kernel's mesh of a solid (options as in SDF3.mesh), kept native
         as a NativeMesh: its stats are known before NativeMesh.mesh()
         simplifies and copies it, so callers can check sizes first.
@@ -2214,9 +2216,14 @@ class Graph:
             different grids they share none there.
         solid: finish the mesh for other software, which shares vertices by
             position and takes every shell for a body: shells thinner than
-            the tolerance are dropped (but the largest), triangles facing
-            against the field are removed and no two vertices of the surface
-            share a position. NativeMesh.mesh() keeps it so."""
+            the tolerance are dropped (but the largest), and triangles that
+            face against the field or cross another are removed where the
+            surface stays within the tolerance. NativeMesh.mesh() keeps it so.
+        spacing: with solid, no two vertices stay closer than this and no
+            triangle lower, so a reader that shares vertices within a smaller
+            tolerance, or rounds them to a finer grid, joins none (0: only
+            vertices at one position part; at most the cell size). Give it
+            to NativeMesh.mesh() instead when that will simplify the mesh."""
         node = self._solid_target(target, "mesh")
         if bounds is None:
             region = None
@@ -2241,7 +2248,8 @@ class Graph:
             max_depth=_whole(max_depth, "max_depth", 0, _MAX_DEPTH) or -1,
             tolerance=0.0 if tolerance is None else _positive(tolerance, "tolerance"),
             max_triangles=0 if max_triangles is None else _whole(max_triangles, "max_triangles", 1, 2**63),
-            lattice=_whole(lattice, "lattice", 0, 2**32 - 1), solid=1 if solid else 0)
+            lattice=_whole(lattice, "lattice", 0, 2**32 - 1), solid=1 if solid else 0,
+            spacing=_nonnegative(spacing, "spacing"))
         if region is not None:
             options.bounds_lo[:] = region.lo.tolist()
             options.bounds_hi[:] = region.hi.tolist()
@@ -2282,12 +2290,14 @@ class NativeMesh:
         """Free the native mesh (idempotent)."""
         self._release()
 
-    def mesh(self, simplify=None):
+    def mesh(self, simplify=None, spacing=0.0):
         """The mesh as a Mesh, simplified within `simplify` mm first when
         given (None or 0 keeps it; see SDF3.mesh), which adds
         `unsimplified_triangles` and `simplify_tolerance` to its stats.
-        Frees the native mesh."""
+        A simplified mesh that was built solid keeps its vertices `spacing`
+        apart (Graph.native_mesh). Frees the native mesh."""
         tolerance = None if simplify is None else _nonnegative(simplify, "simplify")
+        spacing = _nonnegative(spacing, "spacing")
         if self.closed:
             raise SDFError("The native mesh has been freed.")
         library = _native()
@@ -2297,7 +2307,7 @@ class NativeMesh:
                 with self._graph._live() as graph:
                     handle = library.rsdf_mesh_simplify(
                         graph, self._node, self._handle,
-                        ctypes.byref(_SimplifyOptions(tolerance=tolerance, threads=self._threads)))
+                        ctypes.byref(_SimplifyOptions(tolerance=tolerance, threads=self._threads, spacing=spacing)))
                     if not handle:
                         raise _kernel_error("Simplifying the mesh")
             finally:

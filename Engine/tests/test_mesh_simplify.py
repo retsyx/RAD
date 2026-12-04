@@ -543,9 +543,9 @@ result = [box((40, 30, 4)) - union(*[cylinder(2, 10, center=(x, y, 0)) for x in 
         self.assertGreater(budget, report["triangles"])
         copied, copy = [], radsdf.NativeMesh.mesh
 
-        def counted(native, simplify=None):
+        def counted(native, simplify=None, spacing=0.0):
             copied.append((native.stats["triangle_count"], simplify))
-            return copy(native, simplify)
+            return copy(native, simplify, spacing)
 
         with (mock.patch.object(sdf_ops, "EXPORT_TRIANGLE_BUDGET", budget),
               mock.patch.object(sdf_ops, "budget_cell", side_effect=lambda source, solids, cell, *rest: (cell, None)),
@@ -580,9 +580,9 @@ class ThinWallExportTests(unittest.TestCase):
                      "Set RAD_RUN_SANITIZER_FUZZ=1 (needs clang++) to run simplification under sanitizers.")
 class SimplifySanitizerTests(unittest.TestCase):
     """Parallel simplification of crease-heavy meshes, plain and finished as
-    solids (a feather edge gives that specks, folds and touching sheets to
-    repair), in a native driver built with ThreadSanitizer, and with
-    AddressSanitizer and UndefinedBehaviorSanitizer."""
+    solids (a feather edge gives that specks, folds, crossings, necks and
+    close vertices to repair), in a native driver built with ThreadSanitizer,
+    and with AddressSanitizer and UndefinedBehaviorSanitizer."""
     SHAPES = (("frustum", cone(5, 2, 8), 0.1), ("gear", gear(), 0.15),
               ("double cone", cone(3, 0, 10) | cone(3, 0, 10).rotate(180, (1, 0, 0)), 0.05),
               ("knife edges", box((6, 6, 6)) & box((6, 6, 6)).rotate(45, (1, 1, 0)), 0.08),

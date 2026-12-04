@@ -44,7 +44,8 @@ class MeshOptions(ctypes.Structure):
                 ("threads", ctypes.c_int32), ("refine_steps", ctypes.c_int32),
                 ("bounds_lo", ctypes.c_double * 3), ("bounds_hi", ctypes.c_double * 3),
                 ("bounds_valid", ctypes.c_int32), ("max_depth", ctypes.c_int32), ("tolerance", ctypes.c_double),
-                ("max_triangles", ctypes.c_uint64), ("lattice", ctypes.c_uint32), ("solid", ctypes.c_int32)]
+                ("max_triangles", ctypes.c_uint64), ("lattice", ctypes.c_uint32), ("solid", ctypes.c_int32),
+                ("spacing", ctypes.c_double)]
 
 
 class MeshStats(ctypes.Structure):
@@ -308,7 +309,7 @@ class KernelCase(unittest.TestCase):
 
 class EvaluationTests(KernelCase):
     def test_abi_and_version(self):
-        self.assertEqual(self.k.lib.rsdf_abi_version(), 4)
+        self.assertEqual(self.k.lib.rsdf_abi_version(), 5)
         self.assertTrue(self.k.lib.rsdf_kernel_version())
 
     def test_3d_primitives_match_analytic_values(self):

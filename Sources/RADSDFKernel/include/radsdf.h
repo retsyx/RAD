@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define RSDF_ABI_VERSION 4
+#define RSDF_ABI_VERSION 5
 
 typedef struct rsdf_graph rsdf_graph;
 typedef struct rsdf_mesh rsdf_mesh;
@@ -42,8 +42,14 @@ typedef struct {
                                they share none there */
     int32_t solid;          /* nonzero: finish the surface for other software, which shares vertices by
                                position and takes every shell for a body. Shells thinner than the tolerance
-                               are dropped (but the largest), triangles facing against the field are removed
-                               and no two vertices share a position; rsdf_mesh_simplify keeps it so */
+                               are dropped (but the largest); triangles that face against the field or
+                               cross another are removed where the surface stays within the tolerance;
+                               rsdf_mesh_simplify keeps it so */
+    double spacing;         /* with solid: no two vertices of the mesh stay closer than this and no triangle
+                               lower, so a reader that shares vertices within a smaller tolerance, or rounds
+                               them to a finer grid, joins none (0: only vertices at one position part; at
+                               most cell_size). For a mesh that will be simplified, give it to
+                               rsdf_mesh_simplify instead: applied before, it leaves less to simplify */
 } rsdf_mesh_options;
 
 typedef struct {
@@ -121,6 +127,7 @@ typedef struct {
     double tolerance;   /* largest |f| on the simplified surface, in model units (> 0) */
     int32_t threads;    /* worker threads (0 = all cores) */
     int32_t reserved;
+    double spacing;     /* for a mesh built solid: as rsdf_mesh_options.spacing, of the simplified mesh */
 } rsdf_simplify_options;
 
 /* Feature-preserving simplification of a mesh that rsdf_mesh_build or

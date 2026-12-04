@@ -53,7 +53,7 @@ int main(int argc, char **argv) {
         options.crease_angle = 35;
         options.threads = 8;
         rsdf_mesh *mesh = rsdf_mesh_build(graph, root, &options);
-        rsdf_simplify_options many = {0.01, 8, 0}, one = {0.01, 1, 0};
+        rsdf_simplify_options many = {0.01, 8, 0, 0}, one = {0.01, 1, 0, 0};
         rsdf_mesh *simplified = mesh ? rsdf_mesh_simplify(graph, root, mesh, &many) : nullptr;
         rsdf_mesh *serial = mesh ? rsdf_mesh_simplify(graph, root, mesh, &one) : nullptr;
         rsdf_mesh *again = simplified ? rsdf_mesh_simplify(graph, root, simplified, &many) : nullptr;
@@ -76,10 +76,12 @@ int main(int argc, char **argv) {
         rsdf_graph_free(twin);
         options.solid = 1;
         options.lattice = 1;
+        options.spacing = 0.004;
         options.threads = 1;
         rsdf_mesh *solid = rsdf_mesh_build(graph, root, &options);
         options.threads = 8;
         rsdf_mesh *solid_many = rsdf_mesh_build(graph, root, &options);
+        many.spacing = one.spacing = 0.004;
         rsdf_mesh *solid_simplified = solid ? rsdf_mesh_simplify(graph, root, solid, &many) : nullptr;
         rsdf_mesh *solid_serial = solid ? rsdf_mesh_simplify(graph, root, solid, &one) : nullptr;
         if (!solid || !solid_many || !solid_simplified || !solid_serial) {

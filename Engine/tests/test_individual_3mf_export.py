@@ -1,6 +1,8 @@
 """Batch 3MF export preserves parts, their coordinates and shared print placement."""
+import re
 import unittest
 from unittest import mock
+import zipfile
 
 import numpy as np
 
@@ -81,6 +83,21 @@ class IndividualThreeMFExportTests(unittest.TestCase):
                 self.assertEqual(total, report["triangles"])
                 self.assertEqual(sorted(path.name for path in folder.glob("*.3mf")),
                                  [f"part-{index:04d}.3mf" for index in range(len(parts))])
+
+    def test_part_colors_are_written_the_way_slicers_read_them(self):
+        # OrcaSlicer and Bambu Studio match the text "m:colorgroup", keep one color of a group and number
+        # filaments in group order; PrusaSlicer and Cura read names only. Parts of one color share a group.
+        _, folder = self.export(partPresentation={**PRESENTATION, "1": {"name": "Twin", "color": [1, 0, 0.5]}})
+        with zipfile.ZipFile(folder / "model.3mf") as package:
+            model = package.read("3D/3dmodel.model").decode("utf-8")
+        self.assertIn('xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02"', model)
+        self.assertNotIn("requiredextensions", model)
+        self.assertEqual(re.findall(r'<m:colorgroup id="(\d+)">((?:<m:color color="#[0-9A-F]{6}"/>)+)</m:colorgroup>', model),
+                         [("1", '<m:color color="#FF0080"/>'), ("2", '<m:color color="#0040FF"/>')])
+        self.assertEqual(model.count("colorgroup"), 4)
+        self.assertEqual(re.findall(r"""<object id="\d+" type="model" name=(?:"[^"]*"|'[^']*') pid="(\d+)" pindex="0">""", model),
+                         ["1", "1", "2"])
+        self.assertEqual(model.count("<object "), 3)
 
     def assert_presentation(self, meshes, indices):
         self.assertEqual([(name, color) for name, color, _, _ in meshes],
