@@ -604,7 +604,11 @@ class MeasurementTests(unittest.TestCase):
     def test_3mf_vertices_keep_single_precision_coordinates_in_nine_digits(self):
         rng = np.random.default_rng(7)
         positions = np.unique((rng.standard_normal((4096, 3)) * [1e-3, 1.0, 4e3]).astype(np.float32), axis=0)
-        mesh = mock.Mock(positions=positions, triangles=np.arange(len(positions) // 3 * 3).reshape(-1, 3))
+        positions = positions[:len(positions) // 4 * 4]
+        # Closed meshes only: a tetrahedron on every four vertices.
+        a, b, c, d = np.arange(len(positions)).reshape(-1, 4).T
+        mesh = mock.Mock(positions=positions, triangles=np.concatenate([np.stack(face, axis=1) for face in (
+            (a, b, c), (a, d, b), (a, c, d), (b, d, c))]))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "model.3mf"
             sdf_ops.write_3mf(path, [mesh], [0], sdf_ops.Pose([], 1), {})

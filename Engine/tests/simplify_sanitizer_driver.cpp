@@ -1,8 +1,9 @@
 // Sanitizer driver for mesh simplification (test_mesh_simplify.SimplifySanitizerTests):
 // for every "path root cell" triple on the command line, meshes the RSDF
 // graph's root with eight threads, simplifies it with eight threads and with
-// one (the results must match), simplifies the result again, and checks that
-// its mesh is refused against another graph decoded from the same bytes. Built with
+// one (the results must match), simplifies the result again, checks that
+// its mesh is refused against another graph decoded from the same bytes, and
+// does the first three again for a mesh finished as a solid. Built with
 // ThreadSanitizer, or with AddressSanitizer and UndefinedBehaviorSanitizer,
 // any race or memory fault aborts the run or fails it with a report.
 #include <cstdio>
@@ -73,6 +74,25 @@ int main(int argc, char **argv) {
             rsdf_mesh_free(foreign);
         }
         rsdf_graph_free(twin);
+        options.solid = 1;
+        options.lattice = 1;
+        options.threads = 1;
+        rsdf_mesh *solid = rsdf_mesh_build(graph, root, &options);
+        options.threads = 8;
+        rsdf_mesh *solid_many = rsdf_mesh_build(graph, root, &options);
+        rsdf_mesh *solid_simplified = solid ? rsdf_mesh_simplify(graph, root, solid, &many) : nullptr;
+        rsdf_mesh *solid_serial = solid ? rsdf_mesh_simplify(graph, root, solid, &one) : nullptr;
+        if (!solid || !solid_many || !solid_simplified || !solid_serial) {
+            std::printf("%s: solid failed: %s\n", argv[i], rsdf_last_error());
+            ++failures;
+        } else if (!same_mesh(solid, solid_many) || !same_mesh(solid_simplified, solid_serial)) {
+            std::printf("%s: solid: eight threads and one thread differ\n", argv[i]);
+            ++failures;
+        }
+        rsdf_mesh_free(solid_serial);
+        rsdf_mesh_free(solid_simplified);
+        rsdf_mesh_free(solid_many);
+        rsdf_mesh_free(solid);
         rsdf_mesh_stats stats = {};
         rsdf_mesh_get_stats(simplified, &stats);
         std::printf("%s: %llu triangles\n", argv[i], static_cast<unsigned long long>(stats.triangle_count));

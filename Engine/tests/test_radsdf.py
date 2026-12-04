@@ -706,10 +706,11 @@ class LibraryTests(unittest.TestCase):
 
     def test_option_and_stats_layouts_match_the_header(self):
         options, stats = radsdf._MeshOptions, radsdf._MeshStats
-        self.assertEqual(ctypes.sizeof(options), 104)
+        self.assertEqual(ctypes.sizeof(options), 112)
         self.assertEqual((options.max_cells.offset, options.bounds_lo.offset, options.bounds_valid.offset,
-                          options.max_depth.offset, options.tolerance.offset, options.max_triangles.offset),
-                         (16, 32, 80, 84, 88, 96))
+                          options.max_depth.offset, options.tolerance.offset, options.max_triangles.offset,
+                          options.lattice.offset, options.solid.offset),
+                         (16, 32, 80, 84, 88, 96, 104, 108))
         self.assertEqual(ctypes.sizeof(stats), 224)
         self.assertEqual((stats.cavities.offset, stats.volume.offset, stats.cavity_volume.offset,
                           stats.centroid.offset, stats.cell_size.offset, stats.max_deviation.offset,

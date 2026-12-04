@@ -23,6 +23,7 @@ struct rsdf_mesh {
     double box_lo[3] = {0, 0, 0}, box_hi[3] = {0, 0, 0};
     double crease_angle = 35, gradient_step = 0;
     bool spatial_order = false;
+    bool solid = false;  // rsdf_mesh_options::solid
     uint64_t base_vertices = 0;
     std::vector<uint32_t> split_origin, crease_edges;
     std::vector<float> interior_normals;
@@ -721,6 +722,7 @@ std::unique_ptr<rsdf_mesh> build_mesh(const rsdf_graph &graph, uint32_t node, co
     mesh->crease_angle = crease;
     mesh->gradient_step = 1e-4 * h;
     mesh->spatial_order = n.sorts_queries;
+    mesh->solid = options->solid != 0;
     if (!empty) {
         MeshSettings settings;
         settings.cell_size = h;
@@ -731,10 +733,15 @@ std::unique_ptr<rsdf_mesh> build_mesh(const rsdf_graph &graph, uint32_t node, co
         settings.max_cells = options->max_cells ? options->max_cells : kDefaultMaxCells;
         settings.max_triangles = options->max_triangles;
         settings.max_depth = depth;
+        settings.lattice = options->lattice;
         settings.threads = evaluation_threads(n, options->threads);
         settings.refine_steps = options->refine_steps > 0 ? std::min(options->refine_steps, 64) : 6;
         settings.spatial_order = n.sorts_queries;
-        const Surface surface = extract_surface(field, settings);
+        Surface surface = extract_surface(field, settings);
+        if (options->solid) {
+            const RepairSettings repair{tolerance, settings.gradient_step, settings.threads, settings.spatial_order};
+            surface.max_deviation = std::fmax(surface.max_deviation, repair_surface(field, repair, surface).max_deviation);
+        }
         Finisher(surface, field, settings.gradient_step, crease, settings.threads, settings.spatial_order).run(*mesh);
         rsdf_mesh_stats &stats = mesh->stats;
         stats.max_deviation = kDeviationMargin * surface.max_deviation;
@@ -773,6 +780,7 @@ std::unique_ptr<rsdf_mesh> simplify_mesh(const rsdf_graph &graph, uint32_t node,
     mesh->crease_angle = source->crease_angle;
     mesh->gradient_step = source->gradient_step;
     mesh->spatial_order = source->spatial_order;
+    mesh->solid = source->solid;
     if (!source->triangles.empty()) {
         MeshField field{&graph, node, {}, {}};
         std::copy(source->box_lo, source->box_lo + 3, field.lo);
@@ -792,8 +800,12 @@ std::unique_ptr<rsdf_mesh> simplify_mesh(const rsdf_graph &graph, uint32_t node,
                                         source->spatial_order};
         Surface surface = simplify_surface(field, std::move(input), settings);
         surface.active_cells = source->stats.active_cells;
-        mesh->stats.max_deviation =
-            kDeviationMargin * measure_surface(field, surface, source->gradient_step, threads, source->spatial_order);
+        double deviation = measure_surface(field, surface, source->gradient_step, threads, source->spatial_order);
+        if (source->solid) {
+            const RepairSettings repair{tolerance, source->gradient_step, threads, source->spatial_order};
+            deviation = std::fmax(deviation, repair_surface(field, repair, surface).max_deviation);
+        }
+        mesh->stats.max_deviation = kDeviationMargin * deviation;
         Finisher(surface, field, source->gradient_step, source->crease_angle, threads, source->spatial_order)
             .run(*mesh);
     }

@@ -1781,7 +1781,7 @@ def serialize(roots):
 
 _LIBRARY_NAME = "libRADSDF.dylib"
 _LIBRARY_VARIABLE = "RAD_SDF_LIBRARY"
-_ABI_VERSION = 3
+_ABI_VERSION = 4
 _REFINE_STEPS = 6  # the kernel's documented default crossing refinement
 _MIN_CREASE_ANGLE = 1e-9  # degrees; a crease angle of 0 creases every edge
 
@@ -1795,7 +1795,7 @@ class _MeshOptions(ctypes.Structure):
                 ("refine_steps", ctypes.c_int32), ("bounds_lo", ctypes.c_double * 3),
                 ("bounds_hi", ctypes.c_double * 3), ("bounds_valid", ctypes.c_int32),
                 ("max_depth", ctypes.c_int32), ("tolerance", ctypes.c_double),
-                ("max_triangles", ctypes.c_uint64)]
+                ("max_triangles", ctypes.c_uint64), ("lattice", ctypes.c_uint32), ("solid", ctypes.c_int32)]
 
 
 class _MeshStats(ctypes.Structure):
@@ -2204,10 +2204,19 @@ class Graph:
                                 max_depth=max_depth, max_triangles=max_triangles).mesh(simplify)
 
     def native_mesh(self, target, cell_size=None, crease_angle=35.0, max_cells=None, threads=0, bounds=None,
-                    *, tolerance=None, max_depth=3, max_triangles=None):
+                    *, tolerance=None, max_depth=3, max_triangles=None, lattice=0, solid=False):
         """The kernel's mesh of a solid (options as in SDF3.mesh), kept native
         as a NativeMesh: its stats are known before NativeMesh.mesh()
-        simplifies and copies it, so callers can check sizes first."""
+        simplifies and copies it, so callers can check sizes first.
+
+        lattice: which grid of the cell size to mesh on. Meshes on one grid
+            share vertices to the bit where their surfaces coincide; on
+            different grids they share none there.
+        solid: finish the mesh for other software, which shares vertices by
+            position and takes every shell for a body: shells thinner than
+            the tolerance are dropped (but the largest), triangles facing
+            against the field are removed and no two vertices of the surface
+            share a position. NativeMesh.mesh() keeps it so."""
         node = self._solid_target(target, "mesh")
         if bounds is None:
             region = None
@@ -2231,7 +2240,8 @@ class Graph:
             # The kernel reads 0 as its default depth (3) and a negative depth as none.
             max_depth=_whole(max_depth, "max_depth", 0, _MAX_DEPTH) or -1,
             tolerance=0.0 if tolerance is None else _positive(tolerance, "tolerance"),
-            max_triangles=0 if max_triangles is None else _whole(max_triangles, "max_triangles", 1, 2**63))
+            max_triangles=0 if max_triangles is None else _whole(max_triangles, "max_triangles", 1, 2**63),
+            lattice=_whole(lattice, "lattice", 0, 2**32 - 1), solid=1 if solid else 0)
         if region is not None:
             options.bounds_lo[:] = region.lo.tolist()
             options.bounds_hi[:] = region.hi.tolist()

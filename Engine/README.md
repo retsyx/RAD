@@ -417,7 +417,19 @@ built coordinates; pair results are posed.
   a small part of a large design keeps the 0.5 mm cell in its own file.
   Every part is meshed before any is simplified. `cellSize` and `tolerance`
   report the coarsest file's; `maxDeviation` is the largest bound (mm) of
-  the exported triangles' distance from the surface.
+  the exported triangles' distance from the surface. Other software shares a
+  mesh's vertices by position, takes every shell for a body and may merge a
+  file's objects into one mesh, so each mesh is finished as a solid
+  (`Graph.native_mesh(solid=True)`): shells thinner than the 0.02 mm are
+  dropped (but a part's largest), triangles facing into the part are
+  removed, and no two vertices share a position. The objects of a file are
+  meshed on different grids (`lattice`: the object's position in its file),
+  so parts that touch share no vertices where they meet, and the writer
+  moves a vertex off a position an earlier object of the file holds (a
+  sharp corner two parts share) by single-precision steps of the file's
+  largest coordinate. Vertices are written posed, in single precision. The
+  writer refuses a mesh with an edge that does not join exactly two
+  triangles running along it in opposite directions.
 - `validate`: optional `cellSize` → `{ok, cellSize, parts: [{solid, closed,
   boundaryEdges, nonmanifoldEdges, components, cavities, previewCavities,
   volume, previewVolume, volumeChange}], warnings}`. Every part is re-meshed

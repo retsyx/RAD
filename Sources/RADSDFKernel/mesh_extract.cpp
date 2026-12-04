@@ -48,13 +48,18 @@ constexpr size_t kChunk = 1024;
 constexpr size_t kLeafChunk = 256;
 constexpr int kSlots = 48;
 constexpr uint8_t kNoComponent = 0xff;
-// Grid planes lie at (phi + k / 2^l) h for level l, phi = 2 - golden ratio:
-// the offset is in base cells so that the levels nest, and every mesh of
-// the same cell size shares the lattice. Faces at simple coordinates never
-// lie on a grid plane: a face through grid corners makes crossings land
-// exactly on sharp edges, where finite-difference normals are blends that
-// misplace vertices.
+// Grid planes lie at (phi + k / 2^l) h for level l: the offset phi is in base
+// cells so that the levels nest, and every mesh of the same cell size and
+// lattice (MeshSettings::lattice) shares the grid. Lattice i has
+// phi = (i + 1) (2 - golden ratio) mod 1, so no two lattices share planes.
+// Faces at simple coordinates never lie on a grid plane: a face through grid
+// corners makes crossings land exactly on sharp edges, where
+// finite-difference normals are blends that misplace vertices.
 constexpr double kGridShift = 0.3819660112501051;
+inline double lattice_shift(uint32_t lattice) {
+    const double multiple = (static_cast<double>(lattice) + 1) * kGridShift;
+    return multiple - std::floor(multiple);
+}
 constexpr double kBudgetMargin = 1.25;  // growth allowance for balance splits when budgeting refinement
 constexpr double kTopology = 1e300;     // refinement score of leaves at non-manifold edges
 // Refinement rounds beyond the depth: splits spread from refined regions to
@@ -361,11 +366,12 @@ public:
     Extractor(const MeshField &field, const MeshSettings &settings) : field_(field), s_(settings) {
         depth_ = std::max(0, settings.max_depth);
         h_ = settings.cell_size;
+        shift_ = lattice_shift(settings.lattice);
         fine_ = std::ldexp(h_, -depth_);
         const uint64_t limit = (kAxisMask >> depth_) - 8;
         for (int a = 0; a < 3; ++a) {
-            const double first = std::floor(field.lo[a] / h_ - kGridShift) - 2;
-            const double span = std::ceil(field.hi[a] / h_ - kGridShift - first) + 2;
+            const double first = std::floor(field.lo[a] / h_ - shift_) - 2;
+            const double span = std::ceil(field.hi[a] / h_ - shift_ - first) + 2;
             if (!(span <= double(limit)) || !(std::fabs(first) < 0x1p40))
                 throw Error(format("meshing needs too many cells along %c (more than %llu); increase cell_size",
                                    "xyz"[a], static_cast<unsigned long long>(limit)));
@@ -416,7 +422,7 @@ private:
     // World coordinate of fine lattice index `c` along `axis`, from the global
     // index so that meshes of the same cell size agree to the bit.
     double coordinate(int axis, uint64_t c) const {
-        return h_ * (kGridShift + std::ldexp(static_cast<double>(origin_[axis] + static_cast<int64_t>(c)), -depth_));
+        return h_ * (shift_ + std::ldexp(static_cast<double>(origin_[axis] + static_cast<int64_t>(c)), -depth_));
     }
 
     bool in_range(const int64_t c[3]) const {
@@ -455,7 +461,7 @@ private:
                         const uint64_t c[3] = {compact3(code), compact3(code >> 1), compact3(code >> 2)};
                         double *out[3] = {x, y, z};
                         for (int a = 0; a < 3; ++a)
-                            out[a][i] = h_ * (kGridShift + (static_cast<double>(base_origin_[a]) + (c[a] + 0.5) * side));
+                            out[a][i] = h_ * (shift_ + (static_cast<double>(base_origin_[a]) + (c[a] + 0.5) * side));
                     }
                     field_.evaluate(n, x, y, z, v);
                     for (int i = 0; i < n; ++i) keep[first + i] = std::fabs(v[i]) <= reach;
@@ -2177,7 +2183,7 @@ private:
     const MeshField &field_;
     const MeshSettings &s_;
     int depth_ = 0;
-    double h_ = 0, fine_ = 0, cos_normal_ = 1, cos_feature_ = 1, cos_crease_ = -1;
+    double h_ = 0, fine_ = 0, shift_ = kGridShift, cos_normal_ = 1, cos_feature_ = 1, cos_crease_ = -1;
     int64_t origin_[3] = {0, 0, 0};       // global fine index of the grid origin
     int64_t base_origin_[3] = {0, 0, 0};  // the same in base cells
     uint32_t cells_[3] = {0, 0, 0};  // base cells per axis

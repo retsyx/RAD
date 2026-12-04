@@ -579,12 +579,14 @@ class ThinWallExportTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("RAD_RUN_SANITIZER_FUZZ") == "1" and shutil.which("clang++") and kernel_available(),
                      "Set RAD_RUN_SANITIZER_FUZZ=1 (needs clang++) to run simplification under sanitizers.")
 class SimplifySanitizerTests(unittest.TestCase):
-    """Parallel simplification of crease-heavy meshes in a native driver built
-    with ThreadSanitizer, and with AddressSanitizer and
-    UndefinedBehaviorSanitizer."""
+    """Parallel simplification of crease-heavy meshes, plain and finished as
+    solids (a feather edge gives that specks, folds and touching sheets to
+    repair), in a native driver built with ThreadSanitizer, and with
+    AddressSanitizer and UndefinedBehaviorSanitizer."""
     SHAPES = (("frustum", cone(5, 2, 8), 0.1), ("gear", gear(), 0.15),
               ("double cone", cone(3, 0, 10) | cone(3, 0, 10).rotate(180, (1, 0, 0)), 0.05),
-              ("knife edges", box((6, 6, 6)) & box((6, 6, 6)).rotate(45, (1, 1, 0)), 0.08))
+              ("knife edges", box((6, 6, 6)) & box((6, 6, 6)).rotate(45, (1, 1, 0)), 0.08),
+              ("feather edge", sphere(10) - sphere(12, center=(0, 0, 3)), 0.25))
 
     def run_driver(self, flags, environment):
         kernel = Path(__file__).resolve().parents[2] / "Sources" / "RADSDFKernel"

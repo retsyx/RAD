@@ -95,6 +95,7 @@ EXPORT_TOLERANCE = 0.01
 EXPORT_TOLERANCE_CELLS = 0.25
 EXPORT_DEFAULT_COLOR = "#B3BFCC"  # PartColorState.defaultFinish in 8-bit sRGB
 EXPORT_XML_BATCH = 8_192
+EXPORT_SEPARATIONS = 4  # rounds of moving vertices that objects of a file share
 THREE_MF_MODEL_PATH = "3D/3dmodel.model"
 THREE_MF_HEADER = b'<?xml version="1.0" encoding="UTF-8"?>\n'
 THREE_MF_CONTENT_TYPES = THREE_MF_HEADER + b'''<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -258,14 +259,16 @@ class Source:
     def mesh(self, solid, cell, threads, **refinement):
         return self.copied(solid, self.native_mesh(solid, cell, threads, **refinement), cell)
 
-    def native_mesh(self, solid, cell, threads, *, tolerance=None, max_depth=0, max_triangles=None):
+    def native_mesh(self, solid, cell, threads, *, tolerance=None, max_depth=0, max_triangles=None, lattice=0,
+                    solid_finish=False):
         """The part's mesh kept native (radsdf.NativeMesh), to count first:
         uniform unless `max_depth` lets cells split to meet `tolerance` mm
-        within `max_triangles`."""
+        within `max_triangles`; on grid `lattice`, finished for other
+        software when `solid_finish` (Graph.native_mesh)."""
         try:
             return self.graph.native_mesh(self.roots[solid], cell_size=cell, crease_angle=PREVIEW_CREASE_ANGLE,
                                           threads=threads, tolerance=tolerance, max_depth=max_depth,
-                                          max_triangles=max_triangles)
+                                          max_triangles=max_triangles, lattice=lattice, solid=solid_finish)
         except radsdf.SDFError as error:
             raise self.meshing_error(solid, cell, error) from error
 
@@ -1264,10 +1267,12 @@ def export_tolerance(spec, cell):
 
 
 def closed_meshes(source, solids, cell, scales, budget, threads, purpose, tolerance=None, refinement=None,
-                  estimates=None):
+                  estimates=None, lattices=None):
     """Closed meshes of the solids, each at base cell `cell` times its
     `scales` entry, within `budget` triangles in total, coarsening `cell`
-    (at most MAX_EXPORT_REMESHES times) when a pass exceeds it.
+    (at most MAX_EXPORT_REMESHES times) when a pass exceeds it. Each is
+    finished for other software (Graph.native_mesh, solid) on the grid
+    `lattices` gives its solid (default 0).
     `refinement(size)` gives a mesh's (deviation tolerance mm, depth) at its
     cell, whose refinement shares the budget in proportion to `estimates`
     (base triangles per solid at `cell`). Every part is meshed and counted
@@ -1282,7 +1287,8 @@ def closed_meshes(source, solids, cell, scales, budget, threads, purpose, tolera
                 deviation, depth = refinement(size) if refinement else (None, 0)
                 room = part_budget(estimates, index, triangles, budget) if estimates else max(1, budget - triangles)
                 natives.append(source.native_mesh(solid, size, threads, tolerance=deviation, max_depth=depth,
-                                                  max_triangles=room if depth else None))
+                                                  max_triangles=room if depth else None,
+                                                  lattice=lattices[solid] if lattices else 0, solid_finish=True))
                 stats = natives[-1].stats
                 if not stats["triangle_count"] or stats["boundary_edges"] or stats["nonmanifold_edges"]:
                     raise ModelError(f"{source.label(solid)} has no closed manifold surface at the {purpose} cell size of "
@@ -1329,27 +1335,73 @@ def export_part_attributes(records, source):
     return attributes
 
 
-def write_3mf_mesh(stream, mesh, solid, pose):
-    # The kernel duplicates vertices at creases for normals. 3MF uses indexed
-    # topology and does not store shading normals, so share coincident vertices.
-    points, index = np.unique(mesh.positions, axis=0, return_inverse=True)
-    index = index.reshape(-1)
+def written_vertices(mesh, solid, pose):
+    """(points, index): the mesh's vertices as a file holds them, posed in
+    single precision with one vertex per position, and each mesh vertex's
+    index among them. The kernel duplicates vertices at creases for normals;
+    3MF uses indexed topology without shading normals, and a mesh finished
+    for other software has no other coincident vertices."""
+    posed = np.empty_like(mesh.positions)
+    for start in range(0, len(posed), EXPORT_XML_BATCH):
+        posed[start:start + EXPORT_XML_BATCH] = pose.apply(
+            solid, mesh.positions[start:start + EXPORT_XML_BATCH].astype(np.float64))
+    points, index = np.unique(posed, axis=0, return_inverse=True)
+    return points, index.reshape(-1).astype(np.uint32)
+
+
+def separate_objects(objects):
+    """Moves vertices in `objects` (each (N, 3) single precision, one row per
+    position, changed in place) so that no two objects share a position:
+    where k earlier objects have a vertex, a vertex moves k steps along x,
+    each one single-precision step of the largest coordinate (so the objects
+    stay apart wherever a reader moves them within their bounds). Parts that
+    share a sharp corner have a vertex exactly there, and a reader that
+    merges a file's objects into one mesh by position would find edges with
+    four triangles between two such corners."""
+    if len(objects) < 2:
+        return
+    sizes = np.cumsum([0] + [len(points) for points in objects])
+    largest = max((float(np.abs(points).max()) for points in objects if len(points)), default=0.0)
+    unit = np.spacing(np.float32(largest)) if largest > 0 else np.finfo(np.float32).tiny
+    for _ in range(EXPORT_SEPARATIONS):
+        merged = np.concatenate(objects) + np.float32(0)  # -0 as 0
+        bits = merged.view(np.uint32).astype(np.uint64)
+        # Rows in order of their exact coordinates, earlier objects first among equals.
+        order = np.lexsort((bits[:, 2], bits[:, 0] << np.uint64(32) | bits[:, 1]))
+        same = np.all(merged[order[1:]] == merged[order[:-1]], axis=1)
+        if not same.any():
+            return
+        # How many earlier rows share each row's position.
+        place = np.arange(1, len(order))
+        place = (place - np.maximum.accumulate(np.where(same, 0, place)))[same]
+        rows = order[1:][same]
+        moved = merged[rows, 0] + place.astype(np.float32) * unit
+        for index, points in enumerate(objects):
+            mine = (rows >= sizes[index]) & (rows < sizes[index + 1])
+            points[rows[mine] - sizes[index], 0] = moved[mine]
+
+
+def write_3mf_mesh(stream, points, triangles, solid):
+    # 3MF requires every edge to have exactly two triangles that run along it
+    # in opposite directions: each directed edge occurs once, as does its reverse.
+    a, b, c = triangles.astype(np.int64).T
+    if np.any((a == b) | (b == c) | (c == a)):
+        raise ModelError(f"{Source.label(solid)} has degenerate triangles at the export resolution.")
+    forward = np.sort(np.concatenate([a, b, c]) * len(points) + np.concatenate([b, c, a]))
+    backward = np.sort(np.concatenate([b, c, a]) * len(points) + np.concatenate([a, b, c]))
+    if np.any(forward[1:] == forward[:-1]) or not np.array_equal(forward, backward):
+        raise ModelError(f"{Source.label(solid)} has surfaces that touch along an edge at the export resolution; "
+                         "separate or join them.")
+    del a, b, c, forward, backward
     stream.write(b"<mesh><vertices>\n")
     for start in range(0, len(points), EXPORT_XML_BATCH):
-        batch = points[start:start + EXPORT_XML_BATCH].astype(np.float64)
-        rows = pose.apply(solid, batch).tolist()
         # Nine significant digits tell single-precision coordinates apart.
         stream.write("".join('<vertex x="%.9g" y="%.9g" z="%.9g"/>\n' % (x, y, z)
-                             for x, y, z in rows).encode("ascii"))
+                             for x, y, z in points[start:start + EXPORT_XML_BATCH].tolist()).encode("ascii"))
     stream.write(b"</vertices><triangles>\n")
-    for start in range(0, len(mesh.triangles), EXPORT_XML_BATCH):
-        batch = index[mesh.triangles[start:start + EXPORT_XML_BATCH]]
-        a, b, c = batch.T
-        if np.any((a == b) | (b == c) | (c == a)):
-            raise ModelError(f"{Source.label(solid)} has degenerate triangles at the export resolution.")
-        rows = batch.tolist()
+    for start in range(0, len(triangles), EXPORT_XML_BATCH):
         stream.write("".join('<triangle v1="%d" v2="%d" v3="%d"/>\n' % (a, b, c)
-                             for a, b, c in rows).encode("ascii"))
+                             for a, b, c in triangles[start:start + EXPORT_XML_BATCH].tolist()).encode("ascii"))
     stream.write(b"</triangles></mesh>\n")
 
 
@@ -1369,6 +1421,8 @@ def write_3mf(path, meshes, solids, pose, attributes):
     # to assign whole-part colors without looking up its pindex.
     color_ids = {color: identifier for identifier, color in enumerate(colors, 1)}
     first_object_id = len(color_ids) + 1
+    vertices = [written_vertices(mesh, solid, pose) for mesh, solid in zip(meshes, solids)]
+    separate_objects([points for points, _ in vertices])
     staged = path.with_name(path.name + ".tmp")
     try:
         with ZipFile(staged, "w", allowZip64=False) as package:
@@ -1381,10 +1435,11 @@ def write_3mf(path, meshes, solids, pose, attributes):
                              b'<metadata name="Application">RAD</metadata>\n<resources>\n')
                 for color, identifier in color_ids.items():
                     stream.write(f'<m:colorgroup id="{identifier}"><m:color color="{color}"/></m:colorgroup>\n'.encode("ascii"))
-                for identifier, ((name, color), mesh, solid) in enumerate(zip(presentation, meshes, solids), first_object_id):
+                for identifier, ((name, color), mesh, solid, (points, index)) in enumerate(
+                        zip(presentation, meshes, solids, vertices), first_object_id):
                     stream.write(f'<object id="{identifier}" type="model" name={quoteattr(name)} '
                                  f'pid="{color_ids[color]}" pindex="0">\n'.encode("utf-8"))
-                    write_3mf_mesh(stream, mesh, solid, pose)
+                    write_3mf_mesh(stream, points, index[mesh.triangles], solid)
                     stream.write(b"</object>\n")
                 stream.write(b"</resources><build>\n")
                 for identifier in range(first_object_id, first_object_id + len(solids)):
@@ -1425,10 +1480,15 @@ def export(spec, source, output, threads):
         scales = export_scales(source, [indices] if parts is None else parts, cell)
     export_tolerance(spec, 1.0)  # refuses a malformed tolerance before meshing
     cell, estimates = budget_cell(source, indices, cell, scales, EXPORT_BASE_SHARE * EXPORT_TRIANGLE_BUDGET, threads)
+    # A file's objects are meshed on different grids: on one grid, parts that
+    # touch get identical vertices where they meet, and a reader that merges
+    # the objects into one mesh finds edges with four triangles there.
+    lattices = {solid: position for file in ([indices] if parts is None else parts)
+                for position, solid in enumerate(file)}
     meshes, cell = closed_meshes(source, indices, cell, scales, EXPORT_TRIANGLE_BUDGET, threads, "export",
                                  tolerance=lambda size: export_tolerance(spec, size),
                                  refinement=lambda size: (EXPORT_DEVIATION * export_growth(size), EXPORT_DEPTH),
-                                 estimates=estimates)
+                                 estimates=estimates, lattices=lattices)
     by_solid = dict(zip(indices, meshes))
     coarsest = cell * max(scales.values())
     report = {"solids": len(indices), "triangles": sum(len(mesh.triangles) for mesh in meshes), "cellSize": coarsest,

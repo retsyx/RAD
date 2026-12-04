@@ -29,6 +29,7 @@ struct MeshSettings {
     uint64_t max_cells;   // narrow-band base cells (fails beyond) and octree leaves (refinement stops)
     uint64_t max_triangles;  // refinement stops before its estimate exceeds this (0: no limit)
     int max_depth;        // octree levels below cell_size (0: a uniform grid)
+    uint32_t lattice;     // which grid of this cell size to mesh on (mesh_extract.cpp, kGridShift)
     int threads;
     int refine_steps;
     bool spatial_order;   // evaluate crossings and normals in Morton order (costly fields, see Node::sorts_queries)
@@ -67,6 +68,33 @@ inline uint64_t surface_edge_key(uint32_t a, uint32_t b) {
 }
 
 Surface extract_surface(const MeshField &field, const MeshSettings &settings);
+
+// What repair_surface did, and what it left.
+struct RepairReport {
+    uint64_t specks = 0;       // shells dropped
+    uint64_t removed = 0;      // triangles removed (with specks and by edge collapses)
+    uint64_t flipped = 0;      // edges flipped
+    uint64_t moved = 0;        // vertices moved
+    uint64_t folded = 0;       // triangles still facing against the field
+    uint64_t coincident = 0;   // vertices still sharing a position with another
+    double max_deviation = 0;  // largest sampled estimated deviation of the triangles it changed
+};
+
+struct RepairSettings {
+    double tolerance;      // the surface may move by this much (model units)
+    double gradient_step;  // finite-difference step for normals
+    int threads;
+    bool spatial_order;    // measure in Morton order (costly fields)
+};
+
+// Finishes a closed manifold surface as a solid for other software, which
+// shares vertices by position and takes every shell for a body (repair.cpp):
+// drops shells thinner than the tolerance (but the largest), removes
+// triangles facing against the field and leaves no two vertices at one
+// position. Keeps the surface closed and manifold; where it is not, it
+// leaves that part alone. Updates the surface's marks and normals, when it
+// has them. Deterministic for any thread count.
+RepairReport repair_surface(const MeshField &field, const RepairSettings &settings, Surface &surface);
 
 // Fixed-size chunking helper: chunk count for `count` items of `size`.
 inline size_t chunks_of(size_t count, size_t size) { return (count + size - 1) / size; }

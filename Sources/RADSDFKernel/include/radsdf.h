@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define RSDF_ABI_VERSION 3
+#define RSDF_ABI_VERSION 4
 
 typedef struct rsdf_graph rsdf_graph;
 typedef struct rsdf_mesh rsdf_mesh;
@@ -37,6 +37,13 @@ typedef struct {
     double tolerance;       /* estimated surface deviation refinement aims for, model units
                                (<= 0: cell_size / 20) */
     uint64_t max_triangles; /* refinement stops before its triangle estimate exceeds this (0 = no limit) */
+    uint32_t lattice;       /* which grid of this cell size to mesh on. Meshes on one grid share vertices to
+                               the bit where their surfaces coincide (touching parts); on different grids
+                               they share none there */
+    int32_t solid;          /* nonzero: finish the surface for other software, which shares vertices by
+                               position and takes every shell for a body. Shells thinner than the tolerance
+                               are dropped (but the largest), triangles facing against the field are removed
+                               and no two vertices share a position; rsdf_mesh_simplify keeps it so */
 } rsdf_mesh_options;
 
 typedef struct {
