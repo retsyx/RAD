@@ -297,6 +297,9 @@ final class ExactFacesTests: XCTestCase {
         XCTAssertGreaterThan(Double(exactInk.count), 0.85 * Double(meshInk.count), "visible creases keep their strokes")
         XCTAssertLessThan(Double(exactInk.count), 1.15 * Double(meshInk.count), "hidden back edges stay hidden")
         XCTAssertGreaterThan(Double(exactInk.intersection(meshInk).count), 0.8 * Double(meshInk.count))
+        // A silhouette's stroke lies on its only visible face and keeps its
+        // full width over display-mesh faces as over exact ones.
+        XCTAssertGreaterThan(Double(meshInk.count), 0.97 * Double(exactInk.count), "silhouette strokes over mesh faces")
     }
 
     // MARK: Highlights

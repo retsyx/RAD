@@ -59,6 +59,9 @@ enum CADStrokeGeometry {
         float3 cadEye = scn_frame.projectionTransform[3][3] == 0.0
             ? normalize(-cadViewPosition.xyz) : float3(0.0, 0.0, 1.0);
         bool cadHasSurface = false;
+        // Clip-space x and y of one pixel, for the planes' depth slopes.
+        float2 cadPixel = 2.0 * scn_frame.inverseResolution * cadClip.w;
+        float cadSlope = 0.0;
         for (int cadFace = 0; cadFace < 2; ++cadFace) {
             float3 cadNormal = cadSurfaceNormals[cadFace];
             if (dot(cadNormal, cadNormal) < 0.5) { continue; }
@@ -81,8 +84,17 @@ enum CADStrokeGeometry {
                 cadSurfaceDepth = mix(cadFallback, cadSurfaceDepth, cadWeight);
                 cadDepthOffset = cadHasSurface ? max(cadDepthOffset, cadSurfaceDepth) : cadSurfaceDepth;
                 cadHasSurface = true;
+                cadSlope = max(cadSlope, cadWeight * length(cadClipPlane.xy * cadPixel) / abs(cadClipPlane.z));
             }
         }
+        // The rasterizer snaps the face's and the ribbon's vertices to its
+        // subpixel grid independently, so their depths on one plane differ by
+        // up to a small fraction of a pixel times the plane's depth slope.
+        // Beside two visible faces the nearer plane leaves the ribbon a margin
+        // that grows away from the edge; on a silhouette's only visible face
+        // there is none, and a long stroke would lose along its whole length.
+        // Lift the ribbon by a sixteenth of a pixel of that slope.
+        cadDepthOffset += 0.0625 * cadSlope;
         cadClip.z += cadDepthOffset;
         cadClip.xy += cadClipOffset;
         // Bound the precision allowance in view space. A constant normalized
