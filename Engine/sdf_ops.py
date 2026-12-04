@@ -31,7 +31,7 @@ import radsdf
 from assembly_motion import AssemblyMotionError, validate_pose_records
 from sdf_build import (MAX_GEOMETRY_BYTES, MAX_PARTS, PREVIEW_CELLS_ACROSS, PREVIEW_CREASE_ANGLE, PREVIEW_DEPTH,
                        PREVIEW_MINIMUM_CELL, PREVIEW_TOLERANCE_CELLS, HostError, ModelError, mesh_parts, mesh_pieces,
-                       part_budget, unrefined_triangles)
+                       part_budget, unrefined_triangles, unsimplified)
 
 SOURCE_NAME = "source.rsdf"
 SOURCE_FIELDS = frozenset({"operation", "artifact", "artifactIdentity", "partRoots"})
@@ -1470,8 +1470,9 @@ def validate(spec, source, output, threads):
     previews, preview_cell, _ = mesh_parts(source.graph, _Labels([source.label(solid)
                                                                  for solid in range(source.solids)]),
                                            boxes, threads)
-    # Only the previews' sizes and statistics are compared.
-    shares, previews = [len(mesh.triangles) for mesh in previews], [mesh.stats for mesh in previews]
+    # Only the previews' sizes before simplification and statistics are compared.
+    shares = [int(unsimplified(mesh)["triangle_count"]) for mesh in previews]
+    previews = [mesh.stats for mesh in previews]
     cell = preview_cell / 2 if requested is None else requested
     warnings = []
     estimate = sum(shares) * (preview_cell / cell) ** 2

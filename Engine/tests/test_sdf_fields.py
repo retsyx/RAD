@@ -557,12 +557,12 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertTrue([warning for warning in report["warnings"] if "1 sealed cavities" in warning], report)
 
     def test_validation_is_never_coarser_than_the_preview(self):
-        # A budget the finer mesh would exceed coarsens validation at most to
-        # the preview cell size, where the preview fits.
+        # A budget even the preview exceeds coarsens validation at most to
+        # the preview cell size.
         import sdf_ops
         from unittest import mock
         result, folder = build(self, "result = sphere(10)")
-        with mock.patch.object(sdf_ops, "VALIDATE_TRIANGLE_BUDGET", result["partStats"][0]["triangles"] + 1000):
+        with mock.patch.object(sdf_ops, "VALIDATE_TRIANGLE_BUDGET", 1000):
             report, _ = native(folder, result, "validate")
         self.assertTrue(report["ok"], report)
         self.assertEqual(report["cellSize"], result["mesh"]["cellSize"])

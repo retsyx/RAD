@@ -106,7 +106,8 @@ publishes its outputs, each written to a temporary name and renamed:
   gradient at its centroid and corners while f decreases through it along
   its normal). The part's `shell` = 1.1 × max(δ, largest sampled f) + that
   float32 margin: the app's march misses only once f rises above it. Parts
-  share 1,000,000 proxy triangles by their preview triangle counts. A part's
+  share 1,000,000 proxy triangles by their preview triangle counts before
+  simplification. A part's
   offset mesh may refine to four times its share before simplification; a
   proxy whose simplified mesh exceeds its share is meshed once at twice the
   cell, one failing a check once at half the tolerance, and otherwise the
@@ -149,12 +150,15 @@ publishes its outputs, each written to a temporary name and renamed:
 Bounds are the exact extremes of the Float32 vertex positions; volumes, areas,
 centroids and piece counts come from the kernel's mesh statistics. The preview
 base cell size is the design's largest extent over 256, coarsened (with a
-warning) until the predicted unrefined mesh fits three quarters of one million
-triangles, one million vertices and 250,000 crease segments; cells then halve
+warning) until the predicted unrefined mesh fits three quarters of 20,000,000
+triangles, 20,000,000 vertices and 1,000,000 crease segments; cells then halve
 up to three times where triangles stray from the surface by more than a
 twentieth of the cell, within the rest of the triangle budget (each part gets
 the room earlier parts left, shared with later ones by their predicted
-sizes). A part whose mesh is empty, open or encloses no volume
+sizes). Each part's mesh is then simplified within that twentieth of the
+cell, keeping sharp edges and corners, so it holds only the triangles its
+shape needs; the limits count the mesh before simplification. A part whose
+mesh is empty, open or encloses no volume
 is a design error naming the part and suggesting thicker features. Non-manifold
 edges and parts with several disconnected pieces add warnings (sealed cavities
 are voids inside a piece, not pieces). Failed builds

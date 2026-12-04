@@ -49,6 +49,8 @@ PREVIEW_PROBE_FACTOR = 4
 # stray from the surface by more than PREVIEW_TOLERANCE_CELLS of the cell
 # (or turn from its normal). The base cell keeps its estimate within
 # PREVIEW_BASE_SHARE of the triangle budget, leaving the rest to refinement.
+# The finished mesh is simplified within the same tolerance, so it keeps only
+# the triangles the surface needs; the limits bound the meshing before that.
 PREVIEW_DEPTH = 3
 PREVIEW_TOLERANCE_CELLS = 0.05
 PREVIEW_BASE_SHARE = 0.75
@@ -95,7 +97,7 @@ FIELD_ADVICE = ("Every operation needs a finite slope inside the bounds: keep di
                 "the bounds, or shrink the bounds. rad_verify reports every custom field.")
 INPUT_FORMATS = {"stl", "obj"}
 FOLDER_PREFIXES = ("user-folder:", "folder:")
-VALIDATION_RULES_VERSION = 1
+VALIDATION_RULES_VERSION = 2
 
 
 class ModelError(ValueError):
@@ -678,13 +680,24 @@ def part_budget(estimates, index, used, limit):
     return max(1, int(room * estimates[index] / remaining)) if remaining > 0 else max(1, int(room))
 
 
+def unsimplified(mesh):
+    """The kernel's statistics of a preview part's mesh before simplification,
+    which the preview limits bound."""
+    return mesh.stats.get("unsimplified", mesh.stats)
+
+
 def _mesh_part(graph, node, label, cell, threads, budget=None):
+    """A part's preview mesh, simplified within the preview tolerance; its
+    stats keep the kernel's from before simplification under "unsimplified"."""
     import radsdf
     diagnostic = {"stage": "preview_meshing", "cellSize": cell}
+    tolerance = PREVIEW_TOLERANCE_CELLS * cell
     try:
-        mesh = graph.native_mesh(node, cell_size=cell, crease_angle=PREVIEW_CREASE_ANGLE, threads=threads,
-                                 tolerance=PREVIEW_TOLERANCE_CELLS * cell, max_depth=PREVIEW_DEPTH,
-                                 max_triangles=budget).mesh()
+        native = graph.native_mesh(node, cell_size=cell, crease_angle=PREVIEW_CREASE_ANGLE, threads=threads,
+                                   tolerance=tolerance, max_depth=PREVIEW_DEPTH, max_triangles=budget)
+        stats = dict(native.stats)
+        mesh = native.mesh(tolerance)
+        mesh.stats["unsimplified"] = stats
     except radsdf.SDFError as error:
         raise ModelError(f"{label} could not be meshed at the preview cell size of {cell:.4g} mm: {error}",
                          diagnostic=diagnostic) from error
@@ -708,7 +721,8 @@ def mesh_parts(graph, normalized, boxes, threads):
     redone, first with less room for refinement when refinement alone pushed
     the triangles over (at most MAX_PREVIEW_REMESHES times), then at a
     coarser cell size predicted from the triangles so far plus the remaining
-    parts' estimates, at most MAX_PREVIEW_REMESHES times.
+    parts' estimates, at most MAX_PREVIEW_REMESHES times. The limits count
+    the meshes before simplification.
     Returns (meshes, cell size, default cell size).
     """
     cell, default, estimates = preview_cell_size(graph, boxes, threads)
@@ -719,9 +733,10 @@ def mesh_parts(graph, normalized, boxes, threads):
             mesh = _mesh_part(graph, node, label, cell, threads,
                               part_budget(estimates, index, triangles, MAX_TRIANGLES * room))
             meshes.append(mesh)
-            triangles += len(mesh.triangles)
-            vertices += len(mesh.positions)
-            segments += len(mesh.creases)
+            stats = unsimplified(mesh)
+            triangles += int(stats["triangle_count"])
+            vertices += int(stats["vertex_count"])
+            segments += int(stats["crease_segment_count"])
             if triangles > MAX_TRIANGLES or vertices > MAX_VERTICES or segments > MAX_EDGE_SEGMENTS:
                 remaining = sum(_triangle_estimate(box, cell) for box in boxes[index + 1:])
                 break
@@ -729,7 +744,7 @@ def mesh_parts(graph, normalized, boxes, threads):
             return meshes, cell, default
         # Refinement that overshot the triangles alone gets less room first.
         if (recounts < MAX_PREVIEW_REMESHES and vertices <= MAX_VERTICES and segments <= MAX_EDGE_SEGMENTS
-                and any(mesh.stats.get("refined_cells", 0) for mesh in meshes)):
+                and any(unsimplified(mesh).get("refined_cells", 0) for mesh in meshes)):
             recounts += 1
             room *= 0.9 * MAX_TRIANGLES / (triangles + remaining)
             continue
@@ -1415,7 +1430,8 @@ def build_proxies(data, roots, meshes, program, failure, cell, threads):
     proxies: one per part whose GPU field program status is "field", meshed
     on a graph of the design's RSDF `data` with one OFFSET node per such part
     appended (model.rsdf keeps `data`). Budgets follow part_budget with the
-    parts' preview triangle counts. Never raises for a design's geometry."""
+    parts' preview triangle counts before simplification. Never raises for a
+    design's geometry."""
     import numpy as np
     import radsdf
     started = time.perf_counter()
@@ -1435,7 +1451,7 @@ def build_proxies(data, roots, meshes, program, failure, cell, threads):
         except radsdf.SDFError as error:
             return {"error": f"the proxy graph could not be loaded: {error}"}, None
         with graph:
-            estimates = [len(meshes[solid].triangles) for solid in eligible]
+            estimates = [int(unsimplified(meshes[solid])["triangle_count"]) for solid in eligible]
             used = 0
             for index, (solid, node) in enumerate(zip(eligible, nodes)):
                 budget = part_budget(estimates, index, used, PROXY_TRIANGLE_BUDGET)

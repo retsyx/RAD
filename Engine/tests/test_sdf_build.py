@@ -814,8 +814,9 @@ m.couple("geneva", drive, index, **geneva(N))
             _, _, result, arrays = self.build("result = box(1).grid_array((8, 8, 8), (2, 2, 2))", threads=8)
         default = 15 / 256
         self.assertGreater(result["mesh"]["cellSize"], default)
-        self.assertLessEqual(len(arrays["triangles"]), 1_000_000)
-        self.assertGreater(len(arrays["triangles"]), 1_000_000 / 2)
+        self.assertLess(result["mesh"]["cellSize"], 2 * default)
+        # Simplified, every cube keeps two triangles a face.
+        self.assertEqual(len(arrays["triangles"]), 512 * 12)
         self.assertIn("instead of 0.05859 mm", result["warnings"][0])
         self.assertIn("The design has 512 disconnected pieces", result["warnings"][1])
         self.assertAlmostEqual(result["volume"], 512, delta=1)
@@ -836,8 +837,22 @@ m.couple("geneva", drive, index, **geneva(N))
             self.assertLess(estimates[0], sdf_build.PREVIEW_BASE_SHARE * sdf_build.MAX_TRIANGLES)
             meshes, cell, _ = sdf_build.mesh_parts(graph, SimpleNamespace(labels=["posts"]), [box], 2)
             self.assertEqual(cell, expected)
-            self.assertLessEqual(len(meshes[0].triangles), sdf_build.MAX_TRIANGLES)
-            self.assertGreater(meshes[0].stats["refined_cells"], 0)
+            self.assertLessEqual(sdf_build.unsimplified(meshes[0])["triangle_count"], sdf_build.MAX_TRIANGLES)
+            self.assertGreater(sdf_build.unsimplified(meshes[0])["refined_cells"], 0)
+
+    def test_previews_keep_only_the_triangles_the_shape_needs(self):
+        # Meshed at 256 cells across, the box has 786,432 triangles and the
+        # sphere about 46,000; within the preview tolerance the box's faces
+        # need two triangles each.
+        _, _, result, arrays = self.build("result = [box(10), sphere(5, center=(20, 0, 0))]", threads=8)
+        self.assert_mesh_contract(result, arrays)
+        tolerance = sdf_build.PREVIEW_TOLERANCE_CELLS * result["mesh"]["cellSize"]
+        box, ball = result["partStats"]
+        self.assertEqual(box["triangles"], 12)
+        self.assertAlmostEqual(box["volume"], 1000, places=6)
+        self.assertLess(ball["triangles"], 6_000)
+        self.assertLessEqual(ball["maxDeviation"], 2 * tolerance)
+        self.assertAlmostEqual(ball["volume"], 4 / 3 * math.pi * 125, delta=tolerance * 4 * math.pi * 25)
 
     def test_too_detailed_designs_fail_after_two_remeshes(self):
         calls = []
@@ -846,8 +861,8 @@ m.couple("geneva", drive, index, **geneva(N))
         def dense(graph, shape, label, cell, threads, budget=None):
             calls.append(cell)
             mesh = real(graph, shape, label, cell, threads, budget)
-            return radsdf.Mesh(np.zeros((sdf_build.MAX_VERTICES + 1, 3)), np.tile([0.0, 0.0, 1.0], (
-                sdf_build.MAX_VERTICES + 1, 1)), mesh.triangles, mesh.creases, mesh.stats)
+            mesh.stats["unsimplified"]["vertex_count"] = sdf_build.MAX_VERTICES + 1
+            return mesh
         from unittest import mock
         with (tempfile.TemporaryDirectory() as directory, mock.patch.object(sdf_build, "_mesh_part", dense),
               mock.patch.object(sdf_build, "MAX_TRIANGLES", 1_000_000),
